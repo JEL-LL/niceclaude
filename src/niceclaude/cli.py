@@ -51,6 +51,7 @@ the snapshot -- so one snapshot serves many folders under different policies.
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -62,14 +63,15 @@ from datetime import datetime, timedelta, timezone
 from . import hook
 from ._shared import (  # noqa: E402
     ACCOUNT_KEY, CLAUDE_SETTINGS_MARKER_PATH, CONFIG_DIR, DATA_DIR,
-    DEFAULT_BAND, DEFAULT_BAND_DELAY, DEFAULT_CHUNK,
+    DEFAULT_BAND, DEFAULT_BAND_DELAY, DEFAULT_CHUNK, DEFAULT_ENFORCE,
     DEFAULT_FANOUT_RESERVE, DEFAULT_M0, DEFAULT_M1, DEFAULT_MAX_DELAY,
     DEFAULT_POLICY, HOME, HOOK_LOG_PATH, HOOK_TIMEOUT,
-    LOG_PATH, POLICY_PATH, REGISTRY_PATH, RESET_JITTER, ROOT_DIR,
+    LOG_PATH, OVERRIDE_PATH, POLICY_PATH, REGISTRY_PATH, RESET_JITTER,
+    ROOT_DIR, VALID_ENFORCE,
     SETTINGS_PATH,
     MAX_STALE, STALL_MARKER_PATH, STATE_PATH, WINDOW_SECONDS, account_paths,
-    account_slug, blind_delay_of, bucket_pace, model_matches, norm_path,
-    normalize_enforce, off_or_num, path_within,
+    account_slug, blind_delay_of, bucket_pace, enforce_sets, model_matches,
+    norm_path, normalize_enforce, off_or_num, override_sets, path_within,
 )
 
 # "Current session: 11% used · resets Aug 14, 8:10pm (UTC)"
@@ -1748,6 +1750,11 @@ def cmd_uninstall():
     else:
         print(f"policy left alone ({ROOT_DIR}), and this account's logs "
               f"({DATA_DIR})")
+    # Kept like the policy, being configuration; but named, because it is
+    # account-wide and comes back into force on the next install.
+    if override_banner():
+        print(f"this account's window override is kept too ({OVERRIDE_PATH}); "
+              f"`niceclaude override-off` with no argument shows it")
     return 0
 
 
@@ -2047,6 +2054,178 @@ def cmd_global(enabled):
     pol.setdefault("global", {})["enabled"] = enabled
     save_policy(pol)
     print(f"global.enabled = {enabled}")
+    return 0
+
+
+# --- override-on / override-off ----------------------------------------------
+#
+# One account-wide switch per direction, forcing windows off (or on) in every
+# paced folder without editing a rule. Stored per account in override.json,
+# read by the hook through enforce_sets; design decision 25.
+
+def window_list(names):
+    """Window names in the order --enforce documents them, comma-separated."""
+    return ", ".join(w for w in DEFAULT_ENFORCE if w in names) or "none"
+
+
+def parse_windows(text):
+    """`override-on` / `override-off`'s argument: a set of window names, or
+    the string "clear". Raises ValueError with the message to print.
+
+    Strict, unlike normalize_enforce: a typed command that names a window
+    that does not exist is a typo, and falling back to "every window" there
+    would force on, or off, what nobody asked for.
+    """
+    names = [n.strip().lower() for n in text.split(",")]
+    if "clear" in names:
+        if len(names) == 1:
+            return "clear"
+        raise ValueError("`clear` takes no window names; run the command "
+                         "again with only the windows that should remain")
+    unknown = [n for n in names if n not in VALID_ENFORCE]
+    if unknown:
+        raise ValueError(f"unknown window {unknown[0]!r}: choose from "
+                         f"{', '.join(DEFAULT_ENFORCE)}, comma-separated")
+    return set(names)
+
+
+def read_override():
+    """(raw, unreadable): this account's override.json, as the hook sees it.
+
+    raw is the parsed file when override_sets accepts it, else None. A missing
+    file is (None, False); one that cannot be read or parsed, or that
+    override_sets rejects, is (None, True) -- which the hook also treats as no
+    override, and which `status` must not keep quiet about, because it may
+    have lost a forced-on window.
+    """
+    try:
+        with open(OVERRIDE_PATH, encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except FileNotFoundError:
+        return None, False
+    except (OSError, ValueError, RecursionError):
+        return None, True
+    if raw is None or override_sets(raw) is None:
+        return None, True
+    return raw, False
+
+
+def _since(raw, side):
+    """When `side` was last set, or None. Only a finite int or float counts:
+    the file may be damaged, and a bool, NaN or infinity is no time at all.
+    json parses an integer of any size to an int, and `math.isfinite` raises
+    OverflowError on one too large for a float, so that is caught too."""
+    value = raw.get(f"{side}_since") if raw else None
+    try:
+        if type(value) in (int, float) and math.isfinite(value):
+            return value
+    except OverflowError:
+        pass
+    return None
+
+
+def override_banner(now=None):
+    """The OVERRIDE lines at the top of `status` and `list`, or [] when there
+    is no override. Every output, paced folder or not, so a forgotten
+    override is the first thing read."""
+    raw, unreadable = read_override()
+    if unreadable:
+        return [f"{'OVERRIDE:':<16}the override file is unreadable, so every "
+                f"rule enforces",
+                f"{'':16}what it says (a forced-on window is lost): "
+                f"{OVERRIDE_PATH}",
+                f"{'':16}rewrite it: niceclaude override-off-clear"]
+    if raw is None:
+        return []
+    now = time.time() if now is None else now
+    off, on = override_sets(raw)
+    lines = []
+    for side, names in (("off", off), ("on", on)):
+        if not names:
+            continue
+        what = (f"ignores {window_list(names)}" if side == "off"
+                else f"forces {window_list(names)} on")
+        lines.append(f"{'OVERRIDE:':<16}this account {what} in every paced "
+                     f"folder")
+        since = _since(raw, side)
+        try:
+            when = (None if since is None else
+                    datetime.fromtimestamp(since).strftime("%a %m-%d %H:%M"))
+        except (OverflowError, OSError, ValueError):
+            when = None  # finite, but no date the platform can show
+        if when is not None and since > now:
+            lines.append(f"{'':16}(forced {side} since {when} local, which "
+                         f"is in the future: clock changed?)")
+        elif when is not None:
+            lines.append(f"{'':16}(forced {side} since {when} local, "
+                         f"{human_delta(now - since)} ago)")
+        lines.append(f"{'':16}undo: niceclaude override-{side}-clear")
+    return lines
+
+
+def cmd_override(side, windows):
+    """`override-off` / `override-on`, and their `-clear` forms.
+
+    `side` is "off" or "on". `windows` is None (print the current state),
+    "clear", or the comma-separated text to parse. A list REPLACES that
+    side's set, and every window it names leaves the other side: a window is
+    never in both, so nothing downstream resolves a conflict. A clear empties
+    its own side only.
+    """
+    other = "on" if side == "off" else "off"
+    raw, unreadable = read_override()
+    if windows is None:
+        lines = override_banner()
+        print("\n".join(lines) if lines else
+              "no override: every paced folder enforces what its rule says")
+        return 0
+    try:
+        chosen = parse_windows(windows)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if unreadable:
+        print(f"note: replacing an unreadable {OVERRIDE_PATH}")
+    sets = override_sets(raw)  # (empty, empty) for no file or a bad one
+    cur = {"off": set(sets[0]), "on": set(sets[1])}
+    since = {s: _since(raw, s) for s in ("off", "on")}
+    before = {s: set(v) for s, v in cur.items()}
+    now = time.time()
+    if chosen == "clear":
+        cur[side] = set()
+    else:
+        cur[side] = chosen
+        for w in chosen & cur[other]:
+            print(f"{w}: was forced {other}, now forced {side}")
+        cur[other] -= chosen
+    # Each side remembers when it was last set by its own command, which is
+    # what makes an override left over from last week look stale in `status`.
+    # A side emptied by a clear or by moves has no since at all.
+    since[side] = now if cur[side] else None
+    if not cur[other]:
+        since[other] = None
+    record = {}
+    for s in ("off", "on"):
+        record[s] = [w for w in DEFAULT_ENFORCE if w in cur[s]]
+        record[f"{s}_since"] = since[s]
+    write_atomic(OVERRIDE_PATH, json.dumps(record, indent=2))
+    # A verb of its own, never brake/release/throttle, so `grep ' brake '` and
+    # "an unmatched brake means the harness killed the hook" still hold.
+    def csv(names):
+        return ",".join(w for w in DEFAULT_ENFORCE if w in names) or "-"
+    hook.log(f"override off={csv(cur['off'])} on={csv(cur['on'])} "
+             f"(was off={csv(before['off'])} on={csv(before['on'])})")
+    print(f"forced off:     {window_list(cur['off'])}")
+    print(f"forced on:      {window_list(cur['on'])}")
+    if not cur["off"] and not cur["on"]:
+        print("every paced folder now enforces what its rule says")
+    elif os.environ.get("NICECLAUDE_DIR"):
+        # One data dir for every account (decision 25), so one override too.
+        print(f"applies to every paced folder under every account sharing "
+              f"{DATA_DIR} (NICECLAUDE_DIR)")
+    else:
+        print(f"applies to every paced folder under account "
+              f"{hook.describe_key(ACCOUNT_KEY)}")
     return 0
 
 
@@ -2350,6 +2529,10 @@ def cmd_status(path):
     key = norm_path(path)
     matched, entry = resolve(pol, key)
     genabled = pol.get("global", {}).get("enabled", True)
+    # First, and before the unpaced return: an override is about the account,
+    # and one left on since last week has to be the first thing read.
+    for line in override_banner():
+        print(line)
     print(f"folder:         {key}")
     print(f"hook:           {describe_installation()}")
     print(f"global.enabled: {genabled}")
@@ -2387,7 +2570,11 @@ def cmd_status(path):
         blind_hold = (max_delay if blind_hold is None
                       else min(blind_hold, max_delay))
     model = (entry.get("model") or "").lower()
-    enforce = normalize_enforce(entry.get("enforce", dflt.get("enforce")))
+    # The hook's own computation (enforce_sets), so ENFORCED here is what the
+    # hook acts on. `rule` is printed beside it when the override changes it.
+    override, _ = read_override()
+    rule, enforce = enforce_sets(entry, dflt, override)
+    forced_off, forced_on = override_sets(override)
     print(f"matched rule:   {matched}")
     print(f"  paced         {entry.get('paced', False)}")
     print(f"  model         {entry.get('model') or '<undeclared>'}")
@@ -2425,7 +2612,20 @@ def cmd_status(path):
         sight = (f"{human_delta(blind_delay)}, then a blind hold lets the "
                  f"call through")
     print(f"  blind_delay   {sight}")
-    print(f"  enforces      {', '.join(sorted(enforce))}")
+    if enforce == rule:
+        print(f"  enforces      {', '.join(sorted(enforce))}")
+    else:
+        moved = []
+        if rule & forced_off:
+            moved.append(f"{window_list(rule & forced_off)} off")
+        if forced_on - rule:
+            moved.append(f"{window_list(forced_on - rule)} on")
+        print(f"  enforces      {window_list(enforce)}  (rule says "
+              f"{window_list(rule)};")
+        print(f"{'':16}override forces {', '.join(moved)})")
+        if "model" in forced_on - rule and not model:
+            print(f"{'':16}(no model declared here, so the forced-on model "
+                  f"window matches no per-model bucket)")
 
     # The hook's own check, so `status` cannot judge buckets the hook ignores.
     # Every {} stops here: the table below indexes st["ts_epoch"].
@@ -2474,7 +2674,8 @@ def cmd_status(path):
     # the hook rather than recomputed, so `status` cannot claim a folder is
     # running while the hook is holding it. Asked before the table, because
     # whether an unsolvable row is held blind depends on the whole verdict.
-    d = hook.decide(pol, st, key, now, degraded=age > MAX_STALE)
+    d = hook.decide(pol, st, key, now, degraded=age > MAX_STALE,
+                    override=override)
     blind = bool(active and d.get("blind"))
     # The latest throttle-line crossing among the rows the verdict below was
     # actually asked about, or None if nothing is in the band. Read only by
@@ -2482,12 +2683,34 @@ def cmd_status(path):
     # see the band branch. Taken from the same bucket_pace dicts the rows are
     # printed from, never recomputed, so `status` cannot drift from the hook.
     band_wake = None
+    # Overridden rows say so, wider than the usual marks, so every mark is
+    # padded to that width while an override is set and the columns line up.
+    width = 10 if forced_off or forced_on else 8
+
+    def binds(windows, k):
+        # Under `detect` every per-model row may bind some caller, so a
+        # forced-off one is marked as forced off rather than as ignored; the
+        # `per call` mark below still takes over while the window is enforced.
+        per_model = (k.lower().startswith("week:")
+                     and k.lower() != "week:all models")
+        return ((k == "session" and "session" in windows)
+                or (k == "week:all models" and "week" in windows)
+                or ("model" in windows and (
+                    model_matches(k, model)
+                    or (model == hook.DETECT and per_model))))
+
     for k, b in st["buckets"].items():
-        enforced = active and (
-            (k == "session" and "session" in enforce)
-            or (k == "week:all models" and "week" in enforce)
-            or ("model" in enforce and model_matches(k, model)))
-        mark = "ENFORCED" if enforced else "ignored "
+        enforced = active and binds(enforce, k)
+        by_rule = active and binds(rule, k)
+        if enforced and not by_rule:
+            mark = "forced on"
+        elif by_rule and not enforced:
+            # Still priced below, as the hypothetical it is ("would hold"),
+            # so the reader knows how hard this line bites once the override
+            # is cleared.
+            mark = "forced off"
+        else:
+            mark = "ENFORCED" if enforced else "ignored"
         # Under `detect` a model bucket binds some calls and not others, and
         # `status` has no caller to read a model from. Saying ENFORCED or
         # ignored would each be wrong for half of them. Same width as both.
@@ -2508,7 +2731,8 @@ def cmd_status(path):
             family = k.split(":", 1)[1].strip().lower()
             row_blind = bool(hook.decide(pol, st, key, now,
                                          degraded=age > MAX_STALE,
-                                         caller_model=family).get("blind"))
+                                         caller_model=family,
+                                         override=override).get("blind"))
         p = bucket_pace(b, now, m0, m1, band)
         if p is None:
             print(f"  {k:22} unusable (no percentage)")
@@ -2571,14 +2795,14 @@ def cmd_status(path):
         else:
             where = (f"line {p['allowed']:5.1f}% "
                      f"| {p['elapsed'] * 100:5.1f}% elapsed")
-        if (mark == "ENFORCED" and p["region"] == "band"
+        if (mark in ("ENFORCED", "forced on") and p["region"] == "band"
                 and p["wake"] is not None):
             band_wake = (p["wake"] if band_wake is None
                          else max(band_wake, p["wake"]))
         hold = describe_hold(p, enforced, chunk, band_hold, row_blind,
                              blind_hold, now)
-        print(f"  {k:22} {p['pct']:>3.0f}% used | {where} | {mark} "
-              f"| {hold}")
+        print(f"  {k:22} {p['pct']:>3.0f}% used | {where} | "
+              f"{mark:<{width}} | {hold}")
 
     if active and model == hook.DETECT and "model" in enforce:
         # Asked with no caller, so the verdict cannot see a `per call` row.
@@ -2591,7 +2815,10 @@ def cmd_status(path):
         print("right now:      not paced -- the hook returns immediately here")
         return 0
     if not d.get("braked"):
-        if d.get("region") == "band":
+        if not enforce:
+            print("right now:      running -- override forces every enforced "
+                  "window off")
+        elif d.get("region") == "band":
             # Running while between the lines is only reachable with no
             # band_delay, and it is worth naming: the reader is above the
             # throttle line and nothing is holding them, which looks like the
@@ -2744,7 +2971,7 @@ def cmd_status(path):
                         dflt.get("fanout_reserve", DEFAULT_FANOUT_RESERVE))
     if reserve:
         ds = hook.decide(pol, st, key, now, degraded=age > MAX_STALE,
-                         event="SubagentStart")
+                         event="SubagentStart", override=override)
         if ds.get("braked"):
             extra = human_delta(ds.get("wake_at", now) - now)
             print(f"                A SubagentStart is held to m1 {m1}+{reserve} "
@@ -2914,6 +3141,8 @@ def cmd_plot(out, outdir, days, m0, m1, band):
 
 def cmd_list():
     pol = load_policy()
+    for line in override_banner():
+        print(line)
     print(f"global.enabled: {pol.get('global', {}).get('enabled', True)}")
     print(f"defaults:       {json.dumps(pol.get('defaults', {}))}")
     if not pol.get("paths"):
@@ -3103,8 +3332,9 @@ Un-register the hook, keeping policy and logs.
 
 Removes exactly the niceclaude-hook entries `install` added to Claude Code's
 settings.json and leaves the rest of the file as it was. The settings fragment
-is deleted too. policy.json, usage.jsonl and state.json are kept, so a later
-`niceclaude install` picks up the same folders and margins.
+is deleted too. policy.json, usage.jsonl, state.json and an override.json
+are kept, so a later `niceclaude install` picks up the same folders and
+margins; a kept override is named, since it applies again on reinstall.
 
 subagentPromptCacheTtl is removed only if `install --subagent-cache-*` set it
 and it still holds the value written then; a value you set, or changed since,
@@ -3365,6 +3595,82 @@ examples:
   niceclaude global on             # resume the rules as they were
 """),
 
+    "override-off": dict(
+        summary="force windows off in every paced folder, this account",
+        description="""\
+Force windows off in every paced folder, for this account only.
+
+WINDOWS is the --enforce spelling: session, week, model, comma-separated.
+Every folder that is already paced ignores those windows, whatever its rule's
+--enforce says, until the override is cleared; no rule is edited. Made for a
+free reset of the usage limits: burn the weekly or per-model bucket down on
+purpose before it lands, then clear the override.
+
+The list REPLACES the forced-off set, so to un-force part of it, run the
+command again with only what should remain. A window named here that was
+forced on stops being forced on, and the move is printed. `clear` (or
+`override-off-clear`) empties the forced-off set and leaves the forced-on set
+alone. With no argument it prints the current override.
+
+It never paces a folder that is not paced, and `global off` still releases
+everything. A folder left with no window enforced runs free. The override is
+per account: it lives in this account's data directory, next to state.json,
+so forcing the week off here does not let another account overspend its own.
+Under NICECLAUDE_DIR every account shares that directory, and so shares the
+override too.
+
+Every `status` and `list` output starts with an OVERRIDE banner while one is
+set, saying since when; the rows it overrides read `forced off` and are still
+priced (`would hold ...`). Each change is logged to hook.log as `override`.
+""",
+        examples="""\
+examples:
+  niceclaude override-off week,model   # a free reset is coming: burn the week
+  niceclaude override-off model        # keep only model forced off
+  niceclaude override-off-clear        # back to every rule's own --enforce
+"""),
+
+    "override-on": dict(
+        summary="force windows on in every paced folder, this account",
+        description="""\
+Force windows on in every paced folder, for this account only.
+
+The mirror of `override-off`: every folder that is already paced enforces
+WINDOWS (session, week, model, comma-separated) even where its rule's
+--enforce leaves them out. The list REPLACES the forced-on set, a window
+named here leaves the forced-off set, `clear` (or `override-on-clear`)
+empties the forced-on set only, and with no argument it prints the override.
+
+A folder that is not paced stays unpaced. Forcing model on where the rule
+declares no model matches no per-model bucket, and `status` says so; under
+--model detect it applies per call, as an enforced model always does.
+""",
+        examples="""\
+examples:
+  niceclaude override-on session
+  niceclaude override-on clear         # same as override-on-clear
+"""),
+
+    "override-off-clear": dict(
+        summary="empty this account's forced-off set",
+        description="""\
+Empty this account's forced-off set.
+
+Every paced folder goes back to enforcing what its rule says for the windows
+`override-off` had forced off. A forced-on set is left as it was. The same as
+`niceclaude override-off clear`.
+"""),
+
+    "override-on-clear": dict(
+        summary="empty this account's forced-on set",
+        description="""\
+Empty this account's forced-on set.
+
+Every paced folder goes back to enforcing what its rule says for the windows
+`override-on` had forced on. A forced-off set is left as it was. The same as
+`niceclaude override-on clear`.
+"""),
+
     "status": dict(
         summary="explain the policy for a folder",
         description="""\
@@ -3394,6 +3700,12 @@ account's history was left in the root by an older version, it prints the
 two `mv` commands that move it, to be run only if that history is this
 account's alone.
 
+While this account has an override set (`override-off`, `override-on`),
+every status output starts with an OVERRIDE banner saying which windows and
+since when, paced folder or not; the enforces line shows the rule's set and
+the result, and overridden rows read `forced off` (still priced) or `forced
+on`.
+
 Warns when the snapshot is older than 180s, which usually means `watch` is not
 running. If NICECLAUDE_OFF is set in this shell it says so, instead of
 claiming the folder is paced.
@@ -3411,7 +3723,8 @@ Show all configured folders.
 
 Prints the global switch, the `defaults` block, and every rule in policy.json
 with its settings, sorted by path. This is the whole policy; `status` explains
-how it applies to one folder.
+how it applies to one folder. An OVERRIDE banner comes first while this
+account has windows forced on or off (`override-off`, `override-on`).
 """),
 
     "burn": dict(
@@ -3724,6 +4037,16 @@ def build_parser():
     g = _command(sub, "global")
     g.add_argument("state", choices=["on", "off"],
                    help="off suspends every rule; on restores them")
+    for side in ("off", "on"):
+        ov = _command(sub, f"override-{side}")
+        ov.add_argument("windows", nargs="?", metavar="WINDOWS",
+                        help=f"comma-separated windows to force {side} in "
+                             f"every paced folder: session, week, model, as "
+                             f"for --enforce. Replaces the forced-{side} set; "
+                             f"a window named here leaves the other set. "
+                             f"`clear` empties the set. With none, print the "
+                             f"override")
+        _command(sub, f"override-{side}-clear")
     s = _command(sub, "status")
     s.add_argument("path", nargs="?", default=os.getcwd(),
                    help="the folder to explain (default: the current "
@@ -3819,6 +4142,10 @@ def main(argv=None):
         return cmd_off(a.path)
     if a.cmd == "global":
         return cmd_global(a.state == "on")
+    if a.cmd in ("override-off", "override-on"):
+        return cmd_override(a.cmd[len("override-"):], a.windows)
+    if a.cmd in ("override-off-clear", "override-on-clear"):
+        return cmd_override(a.cmd[len("override-"):-len("-clear")], "clear")
     if a.cmd == "status":
         return cmd_status(a.path)
     if a.cmd == "list":

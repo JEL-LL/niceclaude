@@ -272,6 +272,56 @@ This is what makes pacing useful in the *foreground*: several projects worked
 round-robin can each be smoothed across their 5-hour block without any of them
 being held back by a weekly budget you are deliberately spending.
 
+### Overriding the windows everywhere at once, for one account
+
+Sometimes the right `--enforce` set is temporary and account-wide. A free
+reset of the usage limits is coming, and the budget it will wipe is worth
+spending: the weekly and per-model lines should stop holding work back in
+*every* paced folder until the reset lands, and then go back to what each rule
+says. `override-off` does that without editing any rule:
+
+```bash
+niceclaude override-off week,model   # a free reset is coming: burn the week
+niceclaude status .                  # banner confirms; rows show "forced off"
+# ... reset lands ...
+niceclaude override-off-clear        # back to every rule's own --enforce
+```
+
+`override-on` is the mirror image, forcing windows on even where a rule's
+`--enforce` leaves them out. Each takes the `--enforce` spelling, and:
+
+- **A list replaces that direction's set.** To un-force part of it, run the
+  command again with only what should remain. `override-off-clear` (or
+  `override-off clear`) empties the forced-off set and leaves forced-on alone;
+  `override-on-clear` is the reverse. With no argument either command prints
+  the current override.
+- **A window is never forced both ways.** Naming it in one direction takes it
+  out of the other, and the command prints the move
+  (`week: was forced off, now forced on`).
+- **It only changes what already-paced folders enforce.** A folder with no
+  rule, or an `off` rule, stays unpaced under `override-on`, and `global off`
+  still releases everything. A folder left enforcing nothing runs free.
+- **It is per account.** The override lives in the account's own data
+  directory, next to `state.json`, not in the shared `policy.json`: forcing
+  the week off to burn one account toward its reset must not let another
+  account overspend its own. Under `NICECLAUDE_DIR` every account shares one
+  data directory, so they share the override too.
+
+A forgotten override is the risk, so while one is set every `niceclaude status`
+and `niceclaude list` starts with a banner, paced folder or not:
+
+```
+OVERRIDE:       this account ignores week, model in every paced folder
+                (forced off since Thu 11-26 14:02 local, 3h10m ago)
+                undo: niceclaude override-off-clear
+```
+
+In a paced folder the `enforces` line shows the rule's set and the result, and
+the overridden rows read `forced off` (or `forced on`). A forced-off row is
+still priced (`would hold 1d02h`), so you can see how hard that line will bite
+before clearing the override. Each change is logged to `hook.log` as
+`override`.
+
 ## Holding fan-outs to a higher bar
 
 Spawning a dozen subagents commits to far more consumption than taking one more
@@ -821,6 +871,9 @@ another's numbers:
   `policy.json` from any shell, and a folder is paced the same way under every
   account, each measured against its own usage. `install --force` therefore
   resets the rules of every account, and names the others it knows of.
+- **The window override is not.** `override-off` and `override-on` act on the
+  account their own shell names (see
+  [Overriding the windows everywhere at once](#overriding-the-windows-everywhere-at-once-for-one-account)).
 - **One daemon per account.** `watch` and `stop` act on the account their own
   shell names, so start a second `watch` with the second account's
   `CLAUDE_CONFIG_DIR` exported. `deploy/` has a templated systemd unit

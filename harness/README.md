@@ -21,6 +21,7 @@ Everything here is technical and public-safe.
 | `blind-delay-plan.md` | Plan for `blind_delay`, the bounded wait on a hold that cannot see (`design-decisions.md` §22) |
 | `expired-window-plan.md` | Plan for voiding a reading whose window has rolled, rather than extrapolating it (`design-decisions.md` §23) |
 | `per-bucket-latch-plan.md` | Plan for owing a descent to the bucket that earned it, instead of to every banded bucket (`design-decisions.md` §24) |
+| `override-plan.md` | Plan for `override-on` / `override-off`, a per-account switch forcing windows on or off in every paced folder (`design-decisions.md` §25) |
 
 ## The one-paragraph summary
 
@@ -64,6 +65,9 @@ poll happens once a minute rather than once per tool call.
 <data>/hook.log               brake/release events — the only record of
                               overnight behaviour
 <data>/daemon.pid             pidfile
+<data>/override.json          windows `override-off` / `override-on` force off
+                              or on in every paced folder, and since when;
+                              read by the hook only for a paced folder
 <config>/settings.json        optional --settings fragment; `install` registers
                               the hook in ~/.claude/settings.json
                               (CLAUDE_CONFIG_DIR)
@@ -75,7 +79,8 @@ default account (`CLAUDE_CONFIG_DIR` unset, empty, or resolving to
 `~/.claude`), and `<root>/accounts/<slug>` for any other, so two accounts on
 one machine never share a snapshot, a log or a daemon. The slug is the config
 dir's basename plus a CRC32 of its normalized path. `niceclaude paths` prints
-every path for the current account.
+the current account's paths, bar `override.json`: its key set is a fixed
+contract, and the override sits in `data_dir` beside `state.json`.
 
 `NICECLAUDE_DIR` overrides `<root>`, and is then `<data>` for every account,
 unslugged; `<config>` follows it to `<NICECLAUDE_DIR>/config` (decision 16).

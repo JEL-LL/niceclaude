@@ -1125,3 +1125,90 @@ Rejected:
   holds hard to the earner's own throttle line -- and the latch the hook
   actually holds is what `per-bucket-latch-plan.md`'s part B, publishing it
   so `status` can show it, would publish.
+
+## 25. A per-account override of every paced folder's windows
+
+`niceclaude override-off <windows>` and `override-on <windows>` force windows
+off or on in every paced folder, without editing a rule. The case it serves is
+a free reset of the usage limits: the budget it will wipe is worth burning, so
+the weekly lines should stop holding work back everywhere until it lands. The
+alternatives were `on --enforce` per folder (and remembering which ones to put
+back) or `global off`, which drops the 5-hour line too. The settled design is
+`override-plan.md` (D1-D6); what follows is the shape and the two questions
+the plan left to implementation.
+
+**The effective set is `(rule - forced_off) | forced_on`**, taken after
+`normalize_enforce`, in one helper (`_shared.enforce_sets`) that `decide` and
+`cmd_status` both call, so `status` cannot disagree with the hook. An empty
+result runs free: `decide` returns before its no-usable-buckets branch, which
+would otherwise brake blind on every call, and `run` returns `override` before
+it reads the snapshot, so a folder enforcing nothing never pays for a refresh.
+`wants_detection` and `model_tag` read the same effective set, so a forced-on
+`model` under `detect` is detected per call and a forced-off one is not.
+
+**A hold the override ends says so.** The override is re-read every pass, so
+a change mid-hold reaches the frozen agent within a chunk. One rule, in
+`hook.override_ended`, decides the label: a release is `override` iff the
+override differs from the one in force when the hold began AND `decide`
+under that original override, on the same snapshot, would hold hard. It is
+applied at the two exits a change can cause, the not-braked exit and the
+soft (band cap) exit; otherwise each keeps its normal label. The
+`max_delay` and `blind_delay` releases keep theirs regardless, being caps
+that release whatever the override did. An override that leaves nothing
+enforced returns `override` before the snapshot is read. The real `decide`,
+and the `band-release-after-descent` label, see only the latches of windows
+still enforced; the counterfactual sees every latch the invocation earned,
+since it asks about the hold as it began.
+
+**It cannot pace anything.** `paced_entry` (the `global.enabled` check, then
+the rule) runs first and the override is read only after it matched, so `off`
+folders, unmatched folders and `global off` are untouched, and an unpaced
+folder never opens the file.
+
+**Per account, not in `policy.json`.** Rules are about folders and shared;
+an override is about one account's budget. It lives at
+`<data>/override.json`. Under `NICECLAUDE_DIR` that one directory serves every
+account, so they share it, as they share everything else there.
+
+**A malformed file is no override.** `override_sets` accepts only a dict of
+`off` / `on` lists of known window names; anything else reads as no override,
+which fails toward pacing for a forced-off window and loses a forced-on one.
+`status` and `list` print that the file is unreadable rather than staying
+quiet, and the next `override-*` command rewrites it.
+
+**Not stamped with the account key** (plan trap 6). `state.json` carries
+`config_key` because a snapshot is data one account can publish into a
+directory another account reads -- under `NICECLAUDE_DIR`, or from a
+pre-upgrade daemon writing into the root (§19). The two cases a stamp could
+address here do not need one. A hook that has lost `CLAUDE_CONFIG_DIR` is
+keyed as the default account in full -- its `ACCOUNT_KEY`, its snapshot, its
+override -- so a stamp would compare the default key with the default key and
+pass; it would catch nothing. And under `NICECLAUDE_DIR` the plan's decision
+(D3) is that the override is shared, so a stamp that made each account ignore
+the others' override would be working around exactly what was decided. Only
+the CLI writes the file, always from the current account's own data dir.
+
+**Kept by `uninstall`** (plan trap 7). There is no reset command; `uninstall`
+already keeps `policy.json`, the logs and the snapshot because it "stops
+pacing, it does not forget your configuration", and the override is
+configuration. Since it comes back into force on reinstall, `uninstall` names
+it when one is set.
+
+**Smaller choices**, the plan's implementer defaults, all followed: a bare
+`override-on` / `override-off` prints the override; unknown window names, and
+`clear` mixed with names, are refused (not passed through `normalize_enforce`'s
+fall back to everything); `status` and `list` both carry the banner; each
+direction records when its own command last set it (a move out of a set
+leaves its time alone, and an emptied set has none); and each change is
+logged as `override`, never under a brake verb. The file is rewritten rather
+than deleted when both sets are emptied, because `write_atomic` already
+retries the replace Windows can refuse while a hook holds the file, and a
+delete has no such path.
+
+Rejected:
+
+- *Reading the override in `paced_entry`.* That function answers "is this
+  folder paced", which the override must never change.
+- *Letting an emptied set fall back to everything,* as a malformed `enforce`
+  does. That fallback exists for broken config; an override emptying the set
+  is a deliberate choice (D4).

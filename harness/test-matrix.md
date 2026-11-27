@@ -77,6 +77,9 @@ printf '{"cwd":"/tmp/tp","hook_event_name":"PreToolUse"}' | timeout 3 niceclaude
 | 19 | session **50%**, `"window_seconds": "18000"` (quoted); `--blind-delay 5`, `timeout 15` | `/tmp/tp` | **allow after ~5s** — a non-numeric window length takes the same floor; `hook.log` reads `session 50% over floor 5%` then a `(blind-release)`, and never `ERROR ... -- failing open`, which would mean the hook raised and the folder ran unpaced |
 | 20 | session **50%**, `"window_seconds": 600`, `resets_epoch` = now + 305 (line 50.0%, throttle 43.0%, so just over); `week:all models` **50%**, `resets_epoch` = now + 278069 (line 52.0%, throttle 45.0% — in its band, never crossed); `on /tmp/tp --band-delay 5`, `timeout 120` | `/tmp/tp` | **allow after ~70s** — the hold is the session's own descent to the session throttle line, and ends there; `hook.log` ends `release ... (band-release-after-descent)`. The week's own throttle crossing is 11.6h out, and that is what the old code ran down to |
 | 21 | as 20, but `--band-delay 90`, `timeout 180` | `/tmp/tp` | **allow after ~90s**, not ~160s — the band the descent is left sitting in costs `max(0, band_delay - (now - brake_start))`, so the whole hold is one `band_delay`, not a descent plus a fresh one |
+| 22 | session **50%**, week 5%; `niceclaude override-off session` | `/tmp/tp` | **allow** — the override drops the hot window; `hook.log` has an `override off=session ...` line and no `brake` |
+| 23 | session **50%**, week 5%; `on /tmp/tp --model opus --enforce week`, then `niceclaude override-on session` | `/tmp/tp` | **brake** — forced on where the rule leaves it out; `status /tmp/tp` shows the OVERRIDE banner and the session row `forced on` |
+| 24 | as 23 | `/tmp/tpXTRA` | **allow** — `override-on` never paces an unpaced folder; `status /tmp/tpXTRA` still shows the banner |
 
 Cases 20 and 21 are the only ones here whose fixture has a deadline: the
 session is over its line for 22s after you write it, and then its own brake
@@ -146,6 +149,19 @@ and `tests/test_blind_delay.py`: the motivating scenario itself, a crossed
 bucket running down to its own throttle, the wake target across the whole
 over-to-band crossing rather than at one instant, the soft cap's own release
 label, and which entries may arm a latch at all.
+
+Cases 22–24 re-check the per-account override (`design-decisions.md` §25).
+Clear it afterwards with `niceclaude override-off-clear` and
+`niceclaude override-on-clear`, and put case 23's rule back with
+`niceclaude on /tmp/tp --model opus --enforce session,week,model`; a
+forgotten override changes every later case, which is what the banner is
+for. The automated cover is `tests/test_override.py`: the three states per
+window, an emptied set running free rather than blind, `global off` and
+unpaced folders winning, a malformed file reading as no override, the
+unpaced hot path never opening the file, an override set mid-hold releasing
+the agent, replace and cross-direction semantics, each clear touching only
+its own direction, two `CLAUDE_CONFIG_DIR`s keeping separate files, and the
+`status` / `list` banner and row marks.
 
 Latency should be **~20ms** for every allow case except 13, 14 and 17–21.
 
@@ -221,5 +237,7 @@ policy change takes to reach an already-frozen agent.
 ```bash
 niceclaude off /tmp/tp
 niceclaude global on
+niceclaude override-off-clear
+niceclaude override-on-clear
 rm -rf /tmp/tp /tmp/tpXTRA
 ```

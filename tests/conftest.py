@@ -65,3 +65,9 @@ def _default_account(request, monkeypatch, tmp_path):
     # Every install writes the stall marker, so it is pinned the same way.
     monkeypatch.setattr(cli, "STALL_MARKER_PATH",
                         str(tmp_path / "claude_settings_stall_marker.json"))
+    # The hook reads the override on every paced call and `status` prints it,
+    # so one left in the persistent NICECLAUDE_DIR by any test (or by hand)
+    # would change what every later test's paced folder enforces.
+    override = str(tmp_path / "override.json")
+    monkeypatch.setattr(hook, "OVERRIDE_PATH", override)
+    monkeypatch.setattr(cli, "OVERRIDE_PATH", override)

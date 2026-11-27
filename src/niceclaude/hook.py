@@ -29,8 +29,8 @@ from ._shared import (
     ACCOUNT_KEY,
     DEFAULT_BAND, DEFAULT_BAND_DELAY, DEFAULT_CHUNK, DEFAULT_FANOUT_RESERVE,
     DEFAULT_M0, DEFAULT_M1, DEFAULT_MAX_DELAY, HOOK_LOG_PATH,
-    blind_delay_of, bucket_pace, coerce_num, normalize_enforce, MAX_STALE,
-    NEAR_STALE, off_or_num,
+    blind_delay_of, bucket_pace, coerce_num, enforce_sets, MAX_STALE,
+    NEAR_STALE, off_or_num, OVERRIDE_PATH,
     POLICY_PATH,
     STATE_PATH, model_matches, norm_path, path_within,
 )
@@ -40,7 +40,9 @@ def load_json(path, fallback):
     try:
         with open(path, encoding="utf-8") as fh:
             return json.load(fh)
-    except (OSError, ValueError):
+    # RecursionError: valid JSON nested deeper than the parser's stack. It is
+    # a RuntimeError, not a ValueError, and an escape here fails the hook open.
+    except (OSError, ValueError, RecursionError):
         return fallback
 
 
@@ -85,6 +87,15 @@ def load_state(path, key):
     # A string compare and nothing else: no import, no syscall. A stamp that
     # is not a string came from no niceclaude, so it is shown, not trusted.
     return {}, stamp if isinstance(stamp, str) else repr(stamp)
+
+
+def window_of(key):
+    """The `--enforce` window a snapshot bucket key answers to: `session`,
+    `week` for the shared weekly bucket, and `model` for any other weekly
+    one."""
+    if key == "session":
+        return "session"
+    return "week" if key == "week:all models" else "model"
 
 
 def describe_key(key):
@@ -316,25 +327,25 @@ def detect_model(payload):
         return None
 
 
-def wants_detection(policy, entry):
+def wants_detection(policy, entry, override=None):
     """Does this rule pace on the caller's model -- `detect`, with the model
-    window enforced? Only then is a transcript worth opening (D5)."""
+    window enforced once the account's override is applied? Only then is a
+    transcript worth opening (D5)."""
     model = entry.get("model")
     if not isinstance(model, str) or model.lower() != DETECT:
         return False
-    defaults = policy.get("defaults") or {}
-    return "model" in normalize_enforce(entry.get("enforce",
-                                                  defaults.get("enforce")))
+    return "model" in enforce_sets(entry, policy.get("defaults") or {},
+                                   override)[1]
 
 
-def model_tag(policy, entry, caller_model):
+def model_tag(policy, entry, caller_model, override=None):
     """`model=<family>(detected|declared)` or `model=none`, for hook.log (D7).
 
     Says which per-model bucket a hold could have answered to, so `none`
-    also covers a rule that does not enforce the model window at all."""
-    defaults = policy.get("defaults") or {}
-    if "model" not in normalize_enforce(entry.get("enforce",
-                                                  defaults.get("enforce"))):
+    also covers a rule that does not enforce the model window at all, the
+    account's override included."""
+    if "model" not in enforce_sets(entry, policy.get("defaults") or {},
+                                   override)[1]:
         return "model=none"
     model = entry.get("model")
     model = model.lower() if isinstance(model, str) else ""
@@ -345,7 +356,7 @@ def model_tag(policy, entry, caller_model):
 
 
 def decide(policy, state, cwd, now, degraded=False, event=None,
-           latched=frozenset(), caller_model=None):
+           latched=frozenset(), caller_model=None, override=None):
     """Return {'paced':..,'braked':..,'wake_at':..,'reason':..,'blind':..,
     'chunk':..,'max_delay':..,'band_delay':..,'blind_delay':..,'region':..,
     'hold':..,'expired':..,'latch':..}.
@@ -440,6 +451,10 @@ def decide(policy, state, cwd, now, degraded=False, event=None,
 
     `caller_model` is the caller's model family, as `run` detected it, or
     None. It is read only under a rule that declares `detect`.
+
+    `override` is this account's override.json as `run` loaded it, or None.
+    It changes which windows a paced rule enforces (enforce_sets), never
+    whether a folder is paced: an unpaced folder has already returned above.
     """
     entry = paced_entry(policy, cwd)
     if entry is None:
@@ -499,8 +514,19 @@ def decide(policy, state, cwd, now, degraded=False, event=None,
 
     # Which windows this folder answers to. A project you are actively tending
     # may want the 5-hour line to smooth it out while ignoring the weekly line,
-    # which exists to protect budget for days you are not here.
-    enforce = normalize_enforce(entry.get("enforce", defaults.get("enforce")))
+    # which exists to protect budget for days you are not here. The account's
+    # override is applied here, after the rule is normalized.
+    enforce = enforce_sets(entry, defaults, override)[1]
+    if not enforce:
+        # Only an override can empty the set (normalize_enforce never returns
+        # an empty one), and it is a deliberate "run free". Ahead of the
+        # no-usable-buckets branch below, which would otherwise brake blind on
+        # every call: the opposite of what was asked.
+        return {"paced": True, "braked": False, "hold": None, "chunk": chunk,
+                "max_delay": max_delay, "band_delay": band_delay,
+                "blind_delay": blind_delay,
+                "region": "free", "blind": False, "expired": False,
+                "latch": []}
     buckets = state.get("buckets") or {}
     enforced = [
         (k, b) for k, b in buckets.items()
@@ -864,6 +890,27 @@ def decide(policy, state, cwd, now, degraded=False, event=None,
 REFRESH_BACKOFF = (0, 15, 30, 60, 120, 300)
 
 
+def override_ended(policy, state, cwd, now, degraded, event, latched,
+                   caller_model, override, override_at_brake):
+    """Did a mid-hold change to the override end this hold?
+
+    True iff the override differs from the one in force when the hold began
+    (`override_at_brake`), AND `decide` under that original override, on the
+    same snapshot, would still hold HARD. A soft counterfactual is only a
+    band hold, which band_delay bounds whatever the override does, so it is
+    not counted; a hard one would have kept holding. `run` labels a
+    release `override` exactly when this is True, at the exits a change can
+    cause: the not-braked one and the soft cap. (An override that leaves
+    nothing enforced returns `override` earlier, before any snapshot.)
+    """
+    if override == override_at_brake:
+        return False
+    d = decide(policy, state, cwd, now, degraded=degraded, event=event,
+               latched=latched, caller_model=caller_model,
+               override=override_at_brake)
+    return bool(d.get("braked")) and d.get("hold") == "hard"
+
+
 def refresh_snapshot():
     """Self-heal when the daemon is down or lagging. Returns True on success.
 
@@ -914,6 +961,7 @@ def run(cwd, event=None, payload=None):
                          # different order of magnitude from the hold that
                          # earned it.
     was_soft = False
+    override_at_brake = None  # the override in force when this hold began
     told_foreign = False  # `foreign snapshot` is logged once per invocation,
                           # not once per chunk of a hold that cannot refresh
 
@@ -940,10 +988,33 @@ def run(cwd, event=None, payload=None):
         if entry is None:
             return brake_start, "unpaced"
 
+        # The account's override, read only now that a paced rule matched, so
+        # an unpaced folder never opens it. Re-read each pass, like the
+        # policy, so an override changed mid-hold reaches the frozen agent
+        # within one chunk. A missing file is the common case: one failed
+        # open, and load_json's None. An override that leaves nothing
+        # enforced returns here, before the snapshot is read, so it cannot
+        # pay for a refresh it would ignore.
+        override = load_json(OVERRIDE_PATH, None)
+        effective = enforce_sets(entry, policy.get("defaults") or {},
+                                 override)[1]
+        if not effective:
+            return brake_start, "override"
+        # A latch is a descent owed by a bucket this folder enforces. One whose
+        # window the override has since dropped owes nothing here, and kept,
+        # it would label a later soft release as the end of a descent
+        # (`band-release-after-descent`) the override cancelled. So `due`, the
+        # latches of windows still enforced, is what `decide` and that label
+        # see. `latched` itself keeps every latch this invocation earned: it
+        # is what override_ended's counterfactual -- this hold under the
+        # override it began with -- must see, or a descent the override ended
+        # reads there as a mere band hold.
+        due = {k for k in latched if window_of(k) in effective}
+
         # After the gate, so an unpaced folder never opens a transcript, and
         # only for a rule that asks for it. Re-checked each pass so a policy
         # switched to `detect` mid-hold is honoured, but tried only once.
-        if not detected and wants_detection(policy, entry):
+        if not detected and wants_detection(policy, entry, override):
             detected = True
             caller = model_family(detect_model(payload))
 
@@ -953,7 +1024,8 @@ def run(cwd, event=None, payload=None):
         age = snapshot_age(state, now)
         degraded = age is None or age > MAX_STALE
         d = decide(policy, state, cwd, now, degraded=degraded, event=event,
-                   latched=latched, caller_model=caller)
+                   latched=due, caller_model=caller,
+                   override=override)
         # Whether this pass was blind BEFORE any refresh. A hold that turns
         # blind mid-way turns at this decide, not the one after the refresh,
         # so the refresh below is blind time and must be on the blind clock.
@@ -1027,13 +1099,20 @@ def run(cwd, event=None, payload=None):
             age = snapshot_age(state, now)
             degraded = age is None or age > MAX_STALE
             d = decide(policy, state, cwd, now, degraded=degraded,
-                       event=event, latched=latched, caller_model=caller)
+                       event=event, latched=due, caller_model=caller,
+                       override=override)
         first = False
 
         if not d.get("paced"):
             # Kill switch or policy change, possibly mid-brake.
             return brake_start, "unpaced"
         if not d.get("braked"):
+            # `override_ended` says whether a mid-hold override change, not
+            # the line, is what let this through.
+            if brake_start is not None and override_ended(
+                    policy, state, cwd, now, degraded, event, latched, caller,
+                    override, override_at_brake):
+                return brake_start, "override"
             return brake_start, "line-caught-up"
 
         # Latch, by bucket key. Once a bucket is latched it stays latched for
@@ -1086,6 +1165,7 @@ def run(cwd, event=None, payload=None):
 
         if brake_start is None:
             brake_start = now
+            override_at_brake = override
             was_blind = d.get("blind", False)
             was_soft = soft
             # Band holds get their own verb. They are one per tool call, so
@@ -1097,7 +1177,8 @@ def run(cwd, event=None, payload=None):
             # The model tag goes last, after the reason, so every reader that
             # matches on the verb or the cwd= field sees the line unchanged.
             log(f"{verb} cwd={cwd} [{event or 'PreToolUse'}] "
-                f"{d.get('reason', '')} {model_tag(policy, entry, caller)}")
+                f"{d.get('reason', '')} "
+                f"{model_tag(policy, entry, caller, override)}")
         elif was_soft and not soft:
             # A throttle that escalated: a sibling or the foreground session
             # pushed us over the brake line mid-hold, and this is now an
@@ -1129,7 +1210,8 @@ def run(cwd, event=None, payload=None):
             was_soft = False
             was_blind = d.get("blind", False)
             log(f"brake  cwd={cwd} [escalated from throttle] "
-                f"{d.get('reason', '')} {model_tag(policy, entry, caller)}")
+                f"{d.get('reason', '')} "
+                f"{model_tag(policy, entry, caller, override)}")
         elif d.get("blind", False) != was_blind:
             # Crossing between "over the line" and "cannot see" mid-brake is a
             # material change in why we are stopped; record it.
@@ -1199,12 +1281,23 @@ def run(cwd, event=None, payload=None):
                 # band_delay` with brake_start the start of the WHOLE hold,
                 # so its logged duration can dwarf the band_delay knob a bare
                 # `band-release` would name; the distinct reason is what
-                # reconciles the line with itself. Gated on `latched` rather
+                # reconciles the line with itself. Gated on the latch (`due`,
+                # the latches of windows still enforced) rather
                 # than on `not was_soft`, because a hold can open hard with
                 # no descent at all -- blind, say -- and then turn into an
                 # ordinary throttle; nothing ran down there, and the plain
                 # label is the true one.
-                return brake_start, ("band-release-after-descent" if latched
+                #
+                # Unless a mid-hold override change dropped the window that
+                # was holding hard, leaving only this band: then the override
+                # ended the hold, not the band cap. The max_delay and
+                # blind_delay releases keep their own labels whatever the
+                # override did, because those caps release regardless.
+                if override_ended(policy, state, cwd, now, degraded, event,
+                                  latched, caller, override,
+                                  override_at_brake):
+                    return brake_start, "override"
+                return brake_start, ("band-release-after-descent" if due
                                      else "band-release")
             return brake_start, ("max_delay-release-WHILE-BLIND"
                                  if d.get("blind") else "max_delay-release")

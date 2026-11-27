@@ -254,6 +254,23 @@ signs of a daemon that was missed.
 
 ### Added
 
+- **`niceclaude override-off` / `override-on` force windows off or on in every
+  paced folder, for one account, without editing a rule.** Made for a free
+  reset of the usage limits: `override-off week,model` stops the weekly lines
+  holding work back everywhere until `override-off-clear`. A list replaces
+  that direction's set; a window named in one direction leaves the other;
+  each `-clear` (also spelled `override-off clear`) empties its own direction
+  only. It changes only what an already-paced folder enforces: unpaced and
+  `off` folders stay unpaced, `global off` still wins, and a folder left
+  enforcing nothing runs free rather than braking blind. Stored per account
+  as `override.json` beside `state.json` (shared under `NICECLAUDE_DIR`), and
+  read by the hook only after a paced rule has matched, so unpaced folders
+  do not open it. While one is set, `status` and `list` start with an
+  OVERRIDE banner saying since when, and `status` marks overridden rows
+  `forced off` (still priced) or `forced on`. Changes are logged to
+  `hook.log` under the verb `override`. `uninstall` keeps the file and says
+  so.
+
 - **`niceclaude on --model detect` paces each call on its caller's model.** A
   declared `--model` paces the main agent and every subagent as one model, so
   an Opus organizer with Fable subagents either let the subagents past

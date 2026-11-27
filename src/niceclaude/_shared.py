@@ -222,6 +222,12 @@ DATA_DIR = _ACCOUNT["data_dir"]
 LOG_PATH = _ACCOUNT["log_path"]
 STATE_PATH = _ACCOUNT["state_path"]
 HOOK_LOG_PATH = _ACCOUNT["hook_log_path"]
+# `override-on` / `override-off`: windows forced on or off in every paced
+# folder. Per account, unlike policy.json, because it is about one account's
+# budget rather than about folders (design decision 25). Not a key of
+# account_paths: every key there is printed by `niceclaude paths` too, whose
+# key set (cli.PATHS_KEYS) is a contract that never grows.
+OVERRIDE_PATH = os.path.join(DATA_DIR, "override.json")
 
 # Shared by every account: policy is about folders, usage is about accounts, and
 # a per-account policy would leave a folder unpaced under whichever account
@@ -445,6 +451,51 @@ def normalize_enforce(value):
     except TypeError:
         return set(DEFAULT_ENFORCE)
     return chosen or set(DEFAULT_ENFORCE)
+
+
+def override_sets(raw):
+    """(forced_off, forced_on) from a parsed override.json, or None.
+
+    `raw` is what json made of the file, or None when there is none. No file
+    is no override: two empty sets. Anything else that is not a dict of
+    `off` / `on` lists of known window names is None, malformed, and reads as
+    no override too (`enforce_sets`). Stricter than normalize_enforce, and on
+    purpose: only the CLI writes this file, so an unknown name means it was
+    damaged, and guessing what a damaged override meant could force a window
+    off that nobody asked to.
+    """
+    if raw is None:
+        return frozenset(), frozenset()
+    if not isinstance(raw, dict):
+        return None
+    sides = []
+    for side in ("off", "on"):
+        names = raw.get(side, [])
+        if not isinstance(names, list) or not all(
+                isinstance(n, str) and n in VALID_ENFORCE for n in names):
+            return None
+        sides.append(frozenset(names))
+    return sides[0], sides[1]
+
+
+def enforce_sets(entry, defaults, override):
+    """(rule, effective): the windows a paced rule enforces, before and after
+    this account's override.
+
+    The one place the effective set is computed, so the hook and `status`
+    cannot disagree about it. `rule` is normalize_enforce's reading of the
+    rule (or the defaults); `effective` is `(rule - forced_off) | forced_on`,
+    taken after that normalization, so an override that empties the set is
+    not "malformed, enforce everything" but exactly what was asked for: the
+    caller runs free. A malformed override is ignored, which fails toward
+    pacing for a forced-off window and loses a forced-on one; `status` says
+    which.
+    """
+    rule = normalize_enforce(entry.get("enforce", defaults.get("enforce")))
+    sides = override_sets(override)
+    if sides is None:
+        return rule, set(rule)
+    return rule, (rule - sides[0]) | sides[1]
 
 
 def coerce_num(value, fallback):
