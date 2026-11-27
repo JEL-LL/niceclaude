@@ -23,10 +23,14 @@ _SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
 if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
+# Assigned, never setdefault: a developer running the suite from inside a
+# Claude Code session that set CLAUDE_CONFIG_DIR (any non-default account)
+# would otherwise keep their live config dir, and every `install` test that
+# does not pin SETTINGS_PATH itself rewrote that account's settings.json
+# with the suite's placeholder hook path.
 _TMP = tempfile.gettempdir()
-os.environ.setdefault("NICECLAUDE_DIR", os.path.join(_TMP, "niceclaude-pytest"))
-os.environ.setdefault("CLAUDE_CONFIG_DIR",
-                      os.path.join(_TMP, "niceclaude-pytest-claude"))
+os.environ["NICECLAUDE_DIR"] = os.path.join(_TMP, "niceclaude-pytest")
+os.environ["CLAUDE_CONFIG_DIR"] = os.path.join(_TMP, "niceclaude-pytest-claude")
 os.environ.pop("NICECLAUDE_OFF", None)   # a developer's shell must not skew the suite
 
 import pytest  # noqa: E402
