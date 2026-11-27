@@ -834,7 +834,28 @@ materially for a folder that tunes `week.m1` low.
 `status` would also need to show which margins are in force per row -- the
 table already prints a line per bucket, so the column exists.
 
-## 24. Sighting: a mis-shaped `policy.json` or bucket still fails the hook open — OPEN
+## 24. ~~Sighting: a mis-shaped `policy.json` or bucket still fails the hook open~~ — FIXED
+
+**Fixed 2026-11-27.** `_shared.as_dict` reads anything that is not a dict
+as `{}`. The hook applies it to the loaded policy, to `paths` (in
+`resolve`), to every `defaults` read, and to the snapshot's `buckets`;
+`bucket_pace` returns None (no usable percentage) for a bucket that is not
+a dict; `cli.load_policy` reads a non-dict file as the default policy, as
+it already did an unparseable one. Review found two more raises of the same
+kind, both fixed here: a rule's non-string `model` (`_pace` called
+`.lower()` on it) and a non-numeric `ts_epoch` on the degraded path (`_pace`
+subtracted it). The second-model gate found a third: an integer too large
+for a float (json parses `1` followed by 400 zeros to an int) raised
+OverflowError in `coerce_num`, `snapshot_age` and `bucket_pace`. `coerce_num`
+now falls back on one, and the snapshot's numbers that the hook and
+`bucket_pace` read go through `_shared.finite`, which reads one as missing.
+(`cli.py`'s own reads do not yet: sighting 25.) A mis-shaped policy is
+therefore no rules with the reserve at its default, so a window at the line
+still holds. Covered by
+`tests/test_malformed_files.py`; a 392-case sweep of mis-shaped policy,
+override and state files through `hook.run` raised 14 times on this fix's
+first draft and 0 after. The original report follows.
+
 
 Found while writing the global reserve (`design-decisions.md` §26), not
 fixed there. Three hand-edit or corruption shapes still raise inside
@@ -857,3 +878,28 @@ Reproduced on this tree: `hook.resolve([], "/w")` and
 `cli.load_policy` also raises on a `policy.json` that is a list
 (`pol.setdefault`). The fix is the same shape as `coerce_num`'s: treat the
 unusable value as missing, in the direction that keeps pacing.
+
+
+## 25. Sighting: `status` raises on absurd numbers in `state.json` — OPEN
+
+Found by the second-model gate on the sighting 24 fix, 2026-11-27, and left
+open there: the hook itself is clean (a 50,400-case sweep of `hook.run`,
+including `±1e308`, `±10**300` and `10**400` in every snapshot field,
+raised nothing), but `cli.py` reads some of the same fields without
+`_shared.finite`, so `niceclaude status` shows a traceback. Visible, not a
+fail-open, which is why it was not folded into 24.
+
+- `cmd_status`, the branch for `p["elapsed"] is None`: `begins = resets -
+  span_s` and `human_delta(begins - now)` raise OverflowError on a
+  `resets_epoch` or `window_seconds` of `10**400`.
+- `print_reserve_verdict` and the status wake lines call
+  `datetime.fromtimestamp` on a wake taken from a finite but absurd
+  `resets_epoch` (`1e308`): "timestamp out of range for platform time_t".
+  The guard `override_banner` uses (`try/except (OverflowError, OSError,
+  ValueError)`) is the pattern to copy.
+- `legacy_daemon_suspected`: `time.time() - ts` on a root `state.json` whose
+  `ts_epoch` is `10**400`.
+
+Fix shape: `_shared.finite` for those reads, and the guarded
+`fromtimestamp` wherever a wake is rendered as a date.
+

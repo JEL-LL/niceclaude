@@ -29,7 +29,7 @@ from ._shared import (
     ACCOUNT_KEY,
     DEFAULT_BAND, DEFAULT_BAND_DELAY, DEFAULT_CHUNK, DEFAULT_FANOUT_RESERVE,
     DEFAULT_M0, DEFAULT_M1, DEFAULT_MAX_DELAY, HOOK_LOG_PATH,
-    account_switch, blind_delay_of, bucket_pace, coerce_num, enforce_sets,
+    account_switch, as_dict, blind_delay_of, finite, bucket_pace, coerce_num, enforce_sets,
     global_state, MAX_STALE,
     NEAR_STALE, off_or_num, OVERRIDE_PATH,
     POLICY_PATH, RESERVE_NEAR, reserve_applies, reserve_of, reserve_scan,
@@ -135,7 +135,7 @@ def resolve(policy, cwd):
     filesystem root is a legitimate catch-all and matches everything below it.
     """
     best = None
-    for raw, entry in (policy.get("paths") or {}).items():
+    for raw, entry in as_dict(as_dict(policy).get("paths")).items():
         try:
             key = norm_path(raw)
         except (OSError, ValueError):
@@ -349,7 +349,7 @@ def wants_detection(policy, entry, override=None):
     model = entry.get("model")
     if not isinstance(model, str) or model.lower() != DETECT:
         return False
-    return "model" in enforce_sets(entry, policy.get("defaults") or {},
+    return "model" in enforce_sets(entry, as_dict(policy.get("defaults")),
                                    override)[1]
 
 
@@ -359,7 +359,7 @@ def model_tag(policy, entry, caller_model, override=None):
     Says which per-model bucket a hold could have answered to, so `none`
     also covers a rule that does not enforce the model window at all, the
     account's override included."""
-    if "model" not in enforce_sets(entry, policy.get("defaults") or {},
+    if "model" not in enforce_sets(entry, as_dict(policy.get("defaults")),
                                    override)[1]:
         return "model=none"
     model = entry.get("model")
@@ -604,7 +604,7 @@ def _pace(policy, entry, state, now, degraded, event, latched, caller_model,
     # file a human edits. See coerce_num: the failure it prevents is not a
     # crash but a folder that fails open on every tool call while still
     # reporting itself paced.
-    defaults = policy.get("defaults") or {}
+    defaults = as_dict(policy.get("defaults"))
     m0 = coerce_num(entry.get("m0", defaults.get("m0", DEFAULT_M0)), DEFAULT_M0)
     m1 = coerce_num(entry.get("m1", defaults.get("m1", DEFAULT_M1)), DEFAULT_M1)
     # A fan-out is a much larger commitment than one more step of work already
@@ -644,7 +644,10 @@ def _pace(policy, entry, state, now, degraded, event, latched, caller_model,
     # or not, because `run` re-reads it each pass and a hold can turn blind
     # mid-way; resolved in _shared so `status` reads the same number.
     blind_delay = blind_delay_of(entry, defaults)
-    model = declared = (entry.get("model") or "").lower()
+    # A non-string `model` declares nothing, as wants_detection already reads
+    # it; `.lower()` on one raised and failed the folder open (sighting 24).
+    raw_model = entry.get("model")
+    model = declared = raw_model.lower() if isinstance(raw_model, str) else ""
     if declared == DETECT:
         # `caller_model` is the family `run` read from the caller's own
         # transcript. Passed in rather than read here, so this stays pure.
@@ -667,7 +670,7 @@ def _pace(policy, entry, state, now, degraded, event, latched, caller_model,
                 "blind_delay": blind_delay,
                 "region": "free", "blind": False, "expired": False,
                 "latch": []}
-    buckets = state.get("buckets") or {}
+    buckets = as_dict(state.get("buckets"))
     enforced = [
         (k, b) for k, b in buckets.items()
         if (k == "session" and "session" in enforce)
@@ -1009,10 +1012,13 @@ def _pace(policy, entry, state, now, degraded, event, latched, caller_model,
         # letting band_delay release this would assert. What frees a blind
         # agent is max_delay, the knob documented as proceeding while over the
         # line, or blind_delay, the one that exists for exactly this case.
-        age = int(now - (state.get("ts_epoch") or now))
+        # snapshot_age already reads a non-numeric ts_epoch as unknown, which
+        # is how a degraded pass gets here; arithmetic on it raised.
+        ts = finite(state.get("ts_epoch"))
+        age = "of unknown age" if ts is None else f"{int(now - ts)}s old"
         return {"paced": True, "braked": True, "hold": "hard",
                 "wake_at": now + chunk,
-                "reason": f"BLIND: snapshot {age}s old and refresh failing",
+                "reason": f"BLIND: snapshot {age} and refresh failing",
                 "chunk": chunk, "max_delay": max_delay,
                 "band_delay": band_delay, "blind_delay": blind_delay,
                 "region": "over", "blind": True, "expired": expired,
@@ -1072,10 +1078,8 @@ def refresh_snapshot():
 def snapshot_age(state, now):
     """Age from the snapshot's own timestamp rather than the file's mtime: a
     rewritten-but-failed refresh must not look fresh."""
-    ts = state.get("ts_epoch")
-    if not isinstance(ts, (int, float)):
-        return None
-    return now - ts
+    ts = finite(state.get("ts_epoch"))
+    return None if ts is None else now - ts
 
 
 def reserve_wants_model(state, now, reserve):
@@ -1213,7 +1217,7 @@ def run(cwd, event=None, payload=None):
     while True:
         now = time.time()
         pass_start = now     # before any refresh this pass makes
-        policy = load_json(POLICY_PATH, {})
+        policy = as_dict(load_json(POLICY_PATH, {}))
 
         # Cheapest possible gates, from policy.json alone. The shared switch
         # off turns every account off, so nothing else is read. With the
@@ -1243,7 +1247,7 @@ def run(cwd, event=None, payload=None):
         effective = set()
         idle = "unpaced"   # the release label when pacing stops applying
         if entry is not None and switch == "on":
-            effective = enforce_sets(entry, policy.get("defaults") or {},
+            effective = enforce_sets(entry, as_dict(policy.get("defaults")),
                                      override)[1]
             if not effective:
                 idle = "override"

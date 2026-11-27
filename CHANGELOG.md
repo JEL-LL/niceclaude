@@ -494,6 +494,18 @@ signs of a daemon that was missed.
 
 ### Fixed
 
+- **A `policy.json` or `state.json` in the wrong shape no longer turns the
+  hook off.** Valid JSON where a dict belongs -- a policy that is a list,
+  `paths` or `defaults` that is not an object, a usage bucket that is not
+  one -- made the hook raise, and the hook lets a call through on any error,
+  so the folder was neither paced nor held by the reserve. Each is now read
+  as missing or unusable: no rules, the reserve at its default, a rule's
+  non-string `model` as no model, and a bucket with no usable reading
+  (which brakes blind in a paced folder, as one with a non-numeric `pct`
+  does). The hook reads a number too large for a float, anywhere in either
+  file, the same way.
+  `niceclaude` commands read a list `policy.json` as the default policy.
+
 - **A damaged line in `usage.jsonl` can no longer stop `check`, `burn` or
   `plot`.** Two appends that collide can leave a fragment behind. A fragment
   that split a multi-byte character made the whole read fail, and one that

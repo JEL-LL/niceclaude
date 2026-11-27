@@ -517,6 +517,34 @@ def enforce_sets(entry, defaults, override):
     return rule, (rule - sides[0]) | sides[1]
 
 
+def as_dict(value):
+    """`value` if it is a dict, else {}. Every file the hook reads is one a
+    human can edit or a crash can truncate, and a list or a string where a
+    dict belongs made `.get` / `.items()` raise -- which hook.main catches
+    and turns into a call that is neither paced nor held by the reserve.
+    Read as missing instead, the hook still applies whatever survives: the
+    reserve at its default, and any rule that is itself well formed."""
+    return value if isinstance(value, dict) else {}
+
+
+def finite(value):
+    """`value` itself if it is a finite JSON number, else None. The value is
+    returned unconverted, so an int reading still prints as `90%`.
+
+    For numbers read back out of state.json. `isinstance(v, (int, float))`
+    alone is not enough: json parses an integer of any size to an int, and
+    one past float range raises OverflowError the moment arithmetic mixes it
+    with a float -- inside the hook, where any exception fails open (sighting
+    24). A bool still passes, as it did before; that is sighting 15."""
+    if not isinstance(value, (int, float)):
+        return None
+    try:
+        n = float(value)
+    except OverflowError:
+        return None
+    return value if n == n and n not in (float("inf"), float("-inf")) else None
+
+
 def coerce_num(value, fallback):
     """Coerce a policy number, falling back rather than raising.
 
@@ -536,7 +564,7 @@ def coerce_num(value, fallback):
         return fallback
     try:
         n = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # Overflow: a huge int
         return fallback
     if n != n or n in (float("inf"), float("-inf")):
         return fallback
@@ -700,12 +728,12 @@ def reserve_scan(buckets, now, reserve):
         if p is None:
             continue
         at = reserve > 0 and p["pct"] >= line
-        resets = b.get("resets_epoch")
+        resets = finite(b.get("resets_epoch"))
         # p["elapsed"] is None for no clause and for a window not yet begun;
         # in the jitter slack the reset is behind us. None of those has a
         # reset ahead to wait for.
         live = (not p["expired"] and p["elapsed"] is not None
-                and isinstance(resets, (int, float)) and resets > now)
+                and resets is not None and resets > now)
         rows.append({"key": key, "pct": p["pct"], "per_model": is_per_model(key),
                      "at": at, "expired": p["expired"],
                      "wake": resets if at and live else None,
@@ -797,8 +825,9 @@ def bucket_pace(bucket, now, m0, m1, band=0):
     advances, reaching its full width once the brake line has climbed `band`
     above m0, and before that the grubstake is free at full speed.
     """
-    pct = bucket.get("pct")
-    if not isinstance(pct, (int, float)):
+    # A bucket that is not a dict carries no percentage either (sighting 24).
+    pct = finite(bucket.get("pct")) if isinstance(bucket, dict) else None
+    if pct is None:
         # None is the documented "no percentage" case. The rest of the test
         # is the same fail-open guard as `placed` below: pct is read back out
         # of state.json unvalidated, and a quoted "50" raised TypeError at
@@ -817,16 +846,15 @@ def bucket_pace(bucket, now, m0, m1, band=0):
         span = 1  # a nonsensical config must not divide by zero
     band = max(0, band or 0)
     pess = pct + 1
-    resets = bucket.get("resets_epoch")
-    window = bucket.get("window_seconds")
+    resets = finite(bucket.get("resets_epoch"))
+    window = finite(bucket.get("window_seconds"))
     # `placed` must be decided before ANY arithmetic touches these two -- the
     # `resets - window` subtraction included, which is why there is a flag
     # here rather than a bare ternary on None. An earlier version tested only
     # `window <= 0`, AFTER that subtraction, so a non-numeric value in either
     # field sailed straight past the guard whose comment claimed to close
     # this hole: a quoted "18000" raised TypeError at the subtraction itself.
-    placed = (isinstance(resets, (int, float))
-              and isinstance(window, (int, float)) and window > 0)
+    placed = resets is not None and window is not None and window > 0
     start = resets - window if placed else None
     if start is None or now < start:
         # Several ways to have no window position at all, answered by one

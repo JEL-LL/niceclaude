@@ -451,6 +451,10 @@ def load_policy():
             pol = json.load(fh)
     except (json.JSONDecodeError, OSError):
         return json.loads(json.dumps(DEFAULT_POLICY))
+    if not isinstance(pol, dict):
+        # Valid JSON but not a policy (sighting 24): treat it like an
+        # unparseable file rather than raising on `setdefault`.
+        return json.loads(json.dumps(DEFAULT_POLICY))
     for k, v in DEFAULT_POLICY.items():
         pol.setdefault(k, v)
     return pol
