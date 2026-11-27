@@ -234,8 +234,9 @@ def test_foreign_snapshot_is_logged_once_per_invocation(hk, monkeypatch):
 def test_an_unpaced_folder_never_refreshes_over_a_foreign_snapshot(
         hk, monkeypatch):
     """The cheap gate still comes first: test_hook_ordering's rule, with a
-    snapshot that would otherwise demand a refresh."""
-    write(hk / "policy.json", {"paths": {}})
+    snapshot that would otherwise demand a refresh. With the reserve at 0;
+    with it on, a foreign snapshot IS refreshed (tests/test_reserve.py)."""
+    write(hk / "policy.json", {"global": {"reserve": 0}, "paths": {}})
     write(hk / "state.json", snapshot(OVER, KEY_B))
     calls = refresher(monkeypatch, hk)
     assert hook.run(WORK) == (None, "unpaced")

@@ -29,9 +29,11 @@ from ._shared import (
     ACCOUNT_KEY,
     DEFAULT_BAND, DEFAULT_BAND_DELAY, DEFAULT_CHUNK, DEFAULT_FANOUT_RESERVE,
     DEFAULT_M0, DEFAULT_M1, DEFAULT_MAX_DELAY, HOOK_LOG_PATH,
-    blind_delay_of, bucket_pace, coerce_num, enforce_sets, MAX_STALE,
+    account_switch, blind_delay_of, bucket_pace, coerce_num, enforce_sets,
+    global_state, MAX_STALE,
     NEAR_STALE, off_or_num, OVERRIDE_PATH,
-    POLICY_PATH,
+    POLICY_PATH, RESERVE_NEAR, reserve_applies, reserve_of, reserve_scan,
+    shared_enabled,
     STATE_PATH, model_matches, norm_path, path_within,
 )
 
@@ -144,21 +146,34 @@ def resolve(policy, cwd):
     return best
 
 
-def paced_entry(policy, cwd):
-    """The policy entry governing `cwd`, or None if it is not paced at all.
-
-    Split out so the hot path can answer "is this folder even paced?" from
-    policy.json alone -- no snapshot, no network, no subprocess. Getting that
-    order wrong made unpaced folders pay a ~2s `claude -p /usage` refresh on
-    every tool call whenever the snapshot was stale, which is the normal state
-    of affairs if the hook is installed but no daemon is running.
-    """
-    if not (policy.get("global") or {}).get("enabled", True):
-        return None
+def rule_entry(policy, cwd):
+    """The paced rule governing `cwd`, or None, from policy.json alone,
+    regardless of either global switch. A rule that is not a dict paces
+    nothing, rather than raising in the hook and failing open."""
     match = resolve(policy, cwd)
-    if match is None or not match[1].get("paced", False):
+    if match is None or not isinstance(match[1], dict) \
+            or not match[1].get("paced", False):
         return None
     return match[1]
+
+
+def paced_entry(policy, cwd):
+    """The policy entry governing `cwd`, or None if it is not paced at all:
+    rule_entry behind the shared switch in policy.json. The account's own
+    switch is in override.json, which `decide` reads through global_state.
+
+    "Is this folder even paced?" is answered from policy.json alone -- no
+    snapshot, no network, no subprocess. Getting that order wrong made
+    unpaced folders pay a ~2s `claude -p /usage` refresh on every tool call
+    whenever the snapshot was stale, which is the normal state of affairs if
+    the hook is installed but no daemon is running. `run` asks the same two
+    questions itself (shared_enabled, then rule_entry), because the global
+    reserve's gate sits between them and the snapshot, and the reserve keeps
+    an unpaced folder to a refresh rule of its own (reserve_refresh_due).
+    """
+    if not shared_enabled(policy):
+        return None
+    return rule_entry(policy, cwd)
 
 
 # --- per-call model detection (`--model detect`) ----------------------------
@@ -359,7 +374,7 @@ def decide(policy, state, cwd, now, degraded=False, event=None,
            latched=frozenset(), caller_model=None, override=None):
     """Return {'paced':..,'braked':..,'wake_at':..,'reason':..,'blind':..,
     'chunk':..,'max_delay':..,'band_delay':..,'blind_delay':..,'region':..,
-    'hold':..,'expired':..,'latch':..}.
+    'hold':..,'expired':..,'latch':..,'reserve':..}.
 
     'expired' says at least one ENFORCED bucket's window has rolled since the
     snapshot was taken, so its reading is void. `run` reads it to force one
@@ -377,9 +392,17 @@ def decide(policy, state, cwd, now, degraded=False, event=None,
     The same argument bucket_pace's own return shape is built on applies here:
     hook.main catches every exception and fails open, so one consumer reading
     d["expired"] on a branch that omitted it would not misreport a verdict, it
-    would stop pacing the folder. The unpaced early-out above is the one
+    would stop pacing the folder. The bare `{"paced": False}` is the one
     exception, and it is not a verdict at all -- it carries no region, chunk
-    or blind_delay either, and every caller tests `paced` first.
+    or blind_delay either, and every caller tests `braked` or `paced` first.
+    It is returned only when nothing holds: an unpaced folder (no rule, an
+    `off` rule, a global switch that suspends pacing) that the reserve does
+    not hold either.
+
+    'reserve' says whether the global reserve (design decision 26) is part of
+    this hold. It is on every full verdict, paced or not. A reserve hold in a
+    folder nothing paces is a full verdict with 'paced' False and 'braked'
+    True, so `run` holds on it with every key it reads present.
 
     'region' is geometric -- 'free', 'band' or 'over' -- and is reported even
     when nothing brakes, because `run` uses it to decide how fresh the snapshot
@@ -450,16 +473,133 @@ def decide(policy, state, cwd, now, degraded=False, event=None,
     fires on a missing key.
 
     `caller_model` is the caller's model family, as `run` detected it, or
-    None. It is read only under a rule that declares `detect`.
+    None. Pacing reads it only under a rule that declares `detect`; the
+    reserve reads it whatever the rule says, to tell which per-model bucket
+    binds this caller (reserve_entries).
 
     `override` is this account's override.json as `run` loaded it, or None.
-    It changes which windows a paced rule enforces (enforce_sets), never
-    whether a folder is paced: an unpaced folder has already returned above.
+    It changes which windows a paced rule enforces (enforce_sets), and its
+    `global` key is this account's switch (global_state), which can suspend
+    pacing; nothing in it narrows the reserve.
     """
-    entry = paced_entry(policy, cwd)
-    if entry is None:
+    gstate = global_state(policy, override)[0]
+    if gstate == "off":
         return {"paced": False}
+    entry = rule_entry(policy, cwd) if gstate == "on" else None
+    entries, seen = reserve_entries(policy, state, now, caller_model)
+    reserve = reserve_of(policy)
+    if entry is None:
+        if reserve and not seen:
+            entries = [NO_READING]
+        if not entries:
+            return {"paced": False}
+        defaults = policy.get("defaults")
+        if not isinstance(defaults, dict):
+            defaults = {}
+        chunk = max(1.0, coerce_num(defaults.get("chunk", DEFAULT_CHUNK),
+                                    DEFAULT_CHUNK))
+        # No rule, so no max_delay or band_delay: the reserve is hard and
+        # max_delay would not cut it anyway. blind_delay comes from
+        # `defaults`, and bounds a hold that cannot see (R2, R5).
+        return with_reserve(
+            {"paced": False, "braked": False, "hold": None, "chunk": chunk,
+             "max_delay": None, "band_delay": None,
+             "blind_delay": blind_delay_of({}, defaults),
+             "region": "free", "blind": False, "expired": False,
+             "latch": []}, entries, now)
+    d = _pace(policy, entry, state, now, degraded, event, latched,
+              caller_model, override)
+    if reserve and not seen and not d["braked"]:
+        # Pacing that holds nothing (an override that emptied the set) has
+        # not looked at the snapshot; the reserve still needs a reading.
+        # Pacing that holds already says why, blind or not.
+        entries = [NO_READING]
+    return with_reserve(d, entries, now)
 
+
+# The reserve's entry for a snapshot with no usable window in it at all --
+# missing, another account's, or empty: there is nothing to judge, so the
+# reserve holds blind and blind_delay lets the call through (R5).
+NO_READING = ("reserve: no reading of this account's usage", None, False,
+              False)
+
+
+def reserve_entries(policy, state, now, caller_model):
+    """(entries, seen): the windows at the reserve that bind this caller.
+
+    Each entry is (reason, wake, real, void). `wake` is the window's reset
+    and `real` True while it is still ahead; an entry with no reset ahead
+    (no reset clause, a window not yet begun, inside the RESET_JITTER slack,
+    or void) re-checks on the chunk and supports nothing, so a hold resting
+    only on such entries is blind. `void` marks a window that rolled since
+    an at-the-line reading: R2 makes it a refresh, then blind. `seen` says
+    the snapshot had any usable window at all.
+
+    A per-model bucket binds only a caller of its own model, whatever the
+    folder's rule declares (R3), and an unknown caller is bound by none of
+    them -- the `--model detect` answer to an unknown model (D1).
+    """
+    reserve = reserve_of(policy)
+    rows = reserve_scan(state.get("buckets"), now, reserve)
+    line = 100 - reserve
+    out = []
+    for r in rows:
+        if not r["at"] or not reserve_applies(r, caller_model):
+            continue
+        head = f"reserve {r['key']} {r['pct']:g}% >= {line:g}"
+        if r["wake"] is not None:
+            out.append((head, r["wake"], True, False))
+        elif r["expired"]:
+            out.append((head + ", window reset since this reading", None,
+                        False, True))
+        else:
+            out.append((head + ", no reset ahead to wait for", None, False,
+                        False))
+    return out, bool(rows)
+
+
+def with_reserve(d, entries, now):
+    """Verdict `d` with the reserve's entries folded in: one hold, not two.
+
+    A reserve hold is hard and takes the later wake (R2, trap 3). It is
+    blind only if nothing governing it has a supported wake: no reserve
+    entry with its reset ahead, and no confident hard pacing hold beside it
+    (a soft one governs no hard hold). While some reserve entry has its
+    reset ahead, max_delay is cleared: the reserve is absolute, and once it
+    clears the next pass restores max_delay, measured from the same
+    brake_start. A blind reserve hold keeps max_delay and blind_delay, like
+    any other blind hold.
+
+    Beside a hard pacing hold, entries with no reset ahead change nothing:
+    they cannot support the hold or lengthen it past the chunk. The verdict
+    is then left as pacing made it, `reserve` False, so hook.log and
+    `status` name the hold that is actually in force.
+    """
+    real = any(e[2] for e in entries)
+    pace_hard = d["braked"] and d["hold"] == "hard"
+    if not entries or (pace_hard and not real):
+        d["reserve"] = False
+        return d
+    wakes = [e[1] for e in entries if e[2]]
+    if pace_hard:
+        wakes.append(d["wake_at"])
+    reason = "; ".join(e[0] for e in entries)
+    if d["braked"]:
+        reason = f"{d['reason']}; {reason}"
+    d.update(braked=True, hold="hard", reason=reason, region="over",
+             wake_at=max(wakes) if wakes else now + d["chunk"],
+             blind=not (real or (pace_hard and not d["blind"])),
+             expired=d["expired"] or any(e[3] for e in entries),
+             reserve=True)
+    if real:
+        d["max_delay"] = None
+    return d
+
+
+def _pace(policy, entry, state, now, degraded, event, latched, caller_model,
+          override):
+    """decide's pacing half: the verdict for paced rule `entry`, before the
+    reserve is folded in. decide's docstring is the contract."""
     # Every one of these is coerced, because every one of them comes out of a
     # file a human edits. See coerce_num: the failure it prevents is not a
     # crash but a folder that fails open on every tool call while still
@@ -901,7 +1041,9 @@ def override_ended(policy, state, cwd, now, degraded, event, latched,
     not counted; a hard one would have kept holding. `run` labels a
     release `override` exactly when this is True, at the exits a change can
     cause: the not-braked one and the soft cap. (An override that leaves
-    nothing enforced returns `override` earlier, before any snapshot.)
+    nothing enforced is labelled `override` by `run` without asking this:
+    before any snapshot with the global reserve at 0, and at the not-braked
+    exit with it on.)
     """
     if override == override_at_brake:
         return False
@@ -936,13 +1078,84 @@ def snapshot_age(state, now):
     return now - ts
 
 
+def reserve_wants_model(state, now, reserve):
+    """Is a per-model bucket at the reserve? Only then does the reserve need
+    the caller's model, so only then is a transcript opened for it (R3)."""
+    if not reserve:
+        return False
+    return any(r["at"] and r["per_model"]
+               for r in reserve_scan(state.get("buckets"), now, reserve))
+
+
+def reserve_reset_due(rows, age, now):
+    """Has a window at the reserve line passed its printed reset since the
+    snapshot was sampled? Then the reserve hold on it has reached its end,
+    and only a sample taken since can say whether the window rolled (R2).
+
+    `rows` is reserve_scan's, `age` the snapshot's age (not None). It asks
+    inside the RESET_JITTER slack, where bucket_pace does not yet call the
+    reading void, so neither staleness nor expiry would. `run` applies it in
+    every folder, paced or not, and only to reserve rows; pacing's own
+    buckets keep pacing's rule. Once a sample is taken after the reset this
+    stops asking, so a successful refresh is not repeated every chunk; a
+    failed one is held to `run`'s backoff.
+    """
+    taken = now - age    # when the snapshot was sampled
+    return any(r["at"] and r["resets"] is not None
+               and taken < r["resets"] <= now for r in rows)
+
+
+def reserve_refresh_due(state, age, now, reserve, first):
+    """Must the snapshot be refreshed before the reserve judges it, in a
+    folder no pacing applies to? R5, and kept apart from the paced rule.
+
+    Always, when there is no reading of this account: a missing or
+    unparseable snapshot, another account's (load_state hands back {}), one
+    with no timestamp, or one with no usable window. That is no information,
+    so it is refreshed; a failed refresh leaves a blind hold that
+    blind_delay ends (decide's NO_READING).
+
+    Otherwise only a reading near the line justifies the ~2s: one older than
+    MAX_STALE whose last reading of some window sits in
+    `100 - reserve - RESERVE_NEAR <= pct < 100 - reserve`. One already at the
+    line holds on the stale reading without a refresh (stale data can justify
+    braking), and one below the zone is used as it is -- until its window's
+    printed reset passes: a reading at the line taken before its reset is
+    refreshed as soon as the reset is behind us, which is when a reserve
+    hold on it ends (reserve_reset_due, which `run` also applies in paced
+    folders). A window that rolled since an at-or-near reading
+    is refreshed too: on the first pass whatever the age, as the paced rule
+    forces it for an expired reading, and later only once the file is
+    stale, so a hold does not re-run a subprocess on every chunk.
+
+    Every per-model bucket counts here, whoever the caller is: telling them
+    apart needs the transcript, and R3 opens it only for a bucket at the
+    line. So a stale snapshot near the line on a model the caller does not
+    use costs a refresh it might have skipped.
+    """
+    rows = reserve_scan(state.get("buckets"), now, reserve)
+    if age is None or not rows:
+        return True
+    line = 100 - reserve
+    near = line - RESERVE_NEAR
+    if reserve_reset_due(rows, age, now):
+        return True
+    for r in rows:
+        if r["expired"]:
+            if r["pct"] >= near and (first or age > MAX_STALE):
+                return True
+        elif age > MAX_STALE and near <= r["pct"] < line:
+            return True
+    return False
+
+
 def run(cwd, event=None, payload=None):
     # `payload` is the hook's stdin, read only to detect the caller's model.
     brake_start = None
     started = time.time()  # the invocation's own start, for blind_start
     blind_start = None   # when this run of continuous blindness began; None
                          # while the hold (if any) is one data justifies
-    caller = None        # the caller's model family, under `detect` only
+    caller = None        # the caller's model family, once detected
     detected = False     # detection is tried at most once per invocation: a
                          # frozen agent cannot change model while frozen (D5)
     fails = 0            # consecutive failed refreshes, indexes REFRESH_BACKOFF
@@ -964,6 +1177,27 @@ def run(cwd, event=None, payload=None):
     override_at_brake = None  # the override in force when this hold began
     told_foreign = False  # `foreign snapshot` is logged once per invocation,
                           # not once per chunk of a hold that cannot refresh
+    held_by_reserve = False  # did the last pass that held name the reserve?
+
+    def tag():
+        # The log line's model tag (D7). With no pacing in force only the
+        # reserve can have read a model, and only once detection ran.
+        if pacing:
+            return model_tag(policy, entry, caller, override)
+        return f"model={caller}(detected)" if caller else "model=none"
+
+    def detect(policy, entry, override, state, now, reserve):
+        # The caller's model, read at most once per invocation, and only when
+        # something needs it: a paced rule that asks for `detect`, or a
+        # per-model bucket at the reserve (R3), which needs to know whether
+        # this caller is that model's. The normal case opens no transcript.
+        nonlocal detected, caller
+        if detected:
+            return
+        if ((entry is not None and wants_detection(policy, entry, override))
+                or reserve_wants_model(state, now, reserve)):
+            detected = True
+            caller = model_family(detect_model(payload))
 
     def load():
         # STATE_PATH and ACCOUNT_KEY are looked up here, at call time, so the
@@ -981,25 +1215,41 @@ def run(cwd, event=None, payload=None):
         pass_start = now     # before any refresh this pass makes
         policy = load_json(POLICY_PATH, {})
 
-        # Cheapest possible gate, and it must come first: an unpaced folder
-        # needs no usage data, so it must never trigger a refresh. This is the
-        # common case -- every foreground session, on every tool call.
-        entry = paced_entry(policy, cwd)
-        if entry is None:
+        # Cheapest possible gates, from policy.json alone. The shared switch
+        # off turns every account off, so nothing else is read. With the
+        # reserve at 0 an unpaced folder needs no usage data either, so it
+        # reads nothing else and never refreshes: the hot path as it was
+        # before the reserve. Every foreground session, on every tool call.
+        if not shared_enabled(policy):
             return brake_start, "unpaced"
+        reserve = reserve_of(policy)
+        entry = rule_entry(policy, cwd)
+        if entry is None and not reserve:
+            return brake_start, ("reserve-off" if held_by_reserve
+                                 else "unpaced")
 
-        # The account's override, read only now that a paced rule matched, so
-        # an unpaced folder never opens it. Re-read each pass, like the
-        # policy, so an override changed mid-hold reaches the frozen agent
-        # within one chunk. A missing file is the common case: one failed
-        # open, and load_json's None. An override that leaves nothing
-        # enforced returns here, before the snapshot is read, so it cannot
-        # pay for a refresh it would ignore.
+        # The account's override.json: its forced windows and its own global
+        # switch (design decisions 25 and 26). Read once a rule matched or
+        # the reserve is on, so it is read in every folder while the reserve
+        # is; a missing file is one failed open and load_json's None.
+        # Re-read each pass, like the policy, so a change mid-hold reaches
+        # the frozen agent within one chunk. `off` returns before the
+        # snapshot, and so does a folder neither pacing nor the reserve
+        # acts on, so neither can pay for a refresh it would ignore.
         override = load_json(OVERRIDE_PATH, None)
-        effective = enforce_sets(entry, policy.get("defaults") or {},
-                                 override)[1]
-        if not effective:
-            return brake_start, "override"
+        switch = account_switch(override)
+        if switch == "off":
+            return brake_start, "unpaced"
+        effective = set()
+        idle = "unpaced"   # the release label when pacing stops applying
+        if entry is not None and switch == "on":
+            effective = enforce_sets(entry, policy.get("defaults") or {},
+                                     override)[1]
+            if not effective:
+                idle = "override"
+        pacing = bool(effective)
+        if not pacing and not reserve:
+            return brake_start, ("reserve-off" if held_by_reserve else idle)
         # A latch is a descent owed by a bucket this folder enforces. One whose
         # window the override has since dropped owes nothing here, and kept,
         # it would label a later soft release as the end of a descent
@@ -1011,18 +1261,16 @@ def run(cwd, event=None, payload=None):
         # reads there as a mere band hold.
         due = {k for k in latched if window_of(k) in effective}
 
-        # After the gate, so an unpaced folder never opens a transcript, and
-        # only for a rule that asks for it. Re-checked each pass so a policy
-        # switched to `detect` mid-hold is honoured, but tried only once.
-        if not detected and wants_detection(policy, entry, override):
-            detected = True
-            caller = model_family(detect_model(payload))
-
         # Another account's snapshot loads as {}, so its age is None and the
         # refresh below runs: one refresh replaces it with our own.
         state = load()
         age = snapshot_age(state, now)
         degraded = age is None or age > MAX_STALE
+        # After the gates, so a folder neither pacing nor the reserve acts on
+        # never opens a transcript. Re-checked each pass so a policy switched
+        # to `detect` mid-hold is honoured, but tried only once.
+        detect(policy, entry if pacing else None, override, state, now,
+               reserve)
         d = decide(policy, state, cwd, now, degraded=degraded, event=event,
                    latched=due, caller_model=caller,
                    override=override)
@@ -1042,6 +1290,21 @@ def run(cwd, event=None, payload=None):
         # invocation.
         limit = (NEAR_STALE if first and d.get("region") in ("band", "over")
                  else MAX_STALE)
+        # With no pacing in force here (no rule, an `off` rule, `global
+        # reserve-only`, an override that emptied the set), the reserve alone
+        # decides, and it keeps an unpaced folder's refreshes rare: R5, in
+        # reserve_refresh_due. Pacing keeps its own rule below.
+        if pacing:
+            due_refresh = (age is None or age > limit
+                           or (first and d.get("expired"))
+                           # The reserve's reset trigger, for reserve rows
+                           # only, in every folder: a reserve hold ends at
+                           # its window's reset, whatever pacing's rule says.
+                           or (reserve > 0 and reserve_reset_due(
+                               reserve_scan(state.get("buckets"), now,
+                                            reserve), age, now)))
+        else:
+            due_refresh = reserve_refresh_due(state, age, now, reserve, first)
         # No refresh once the blind allowance is spent. The last nap lands
         # exactly on the blind deadline, and a refresh started now is
         # synchronous and can take up to its own 180s timeout before the
@@ -1086,8 +1349,7 @@ def run(cwd, event=None, payload=None):
         # expired. One refresh per invocation is the guarantee the rest of
         # this block already makes, and it remains the right one -- every
         # completed step is followed by a fresh invocation.
-        if ((age is None or age > limit or (first and d.get("expired")))
-                and now >= next_try and not spent):
+        if due_refresh and now >= next_try and not spent:
             if refresh_snapshot():
                 fails = 0
                 next_try = 0.0
@@ -1098,15 +1360,27 @@ def run(cwd, event=None, payload=None):
             state = load()
             age = snapshot_age(state, now)
             degraded = age is None or age > MAX_STALE
+            detect(policy, entry if pacing else None, override, state, now,
+                   reserve)
             d = decide(policy, state, cwd, now, degraded=degraded,
                        event=event, latched=due, caller_model=caller,
                        override=override)
         first = False
 
-        if not d.get("paced"):
-            # Kill switch or policy change, possibly mid-brake.
-            return brake_start, "unpaced"
         if not d.get("braked"):
+            if held_by_reserve:
+                # The last pass held on the reserve and nothing holds now:
+                # the reserve was set to 0, or its window cleared.
+                return brake_start, ("reserve-off" if not reserve
+                                     else "reserve-cleared")
+            if not pacing or not d.get("paced"):
+                # Kill switch, policy change or an override that emptied the
+                # set, possibly mid-brake. Tested on `pacing`, not only on
+                # the verdict: with the reserve on, an emptied set still
+                # reaches `decide`, whose verdict is then pacing's run-free
+                # one, `paced` True, and must not read as the line catching
+                # up.
+                return brake_start, idle
             # `override_ended` says whether a mid-hold override change, not
             # the line, is what let this through.
             if brake_start is not None and override_ended(
@@ -1114,6 +1388,7 @@ def run(cwd, event=None, payload=None):
                     override, override_at_brake):
                 return brake_start, "override"
             return brake_start, "line-caught-up"
+        held_by_reserve = bool(d.get("reserve"))
 
         # Latch, by bucket key. Once a bucket is latched it stays latched for
         # the rest of this invocation, which is what carries it down through
@@ -1178,7 +1453,7 @@ def run(cwd, event=None, payload=None):
             # matches on the verb or the cwd= field sees the line unchanged.
             log(f"{verb} cwd={cwd} [{event or 'PreToolUse'}] "
                 f"{d.get('reason', '')} "
-                f"{model_tag(policy, entry, caller, override)}")
+                f"{tag()}")
         elif was_soft and not soft:
             # A throttle that escalated: a sibling or the foreground session
             # pushed us over the brake line mid-hold, and this is now an
@@ -1211,7 +1486,7 @@ def run(cwd, event=None, payload=None):
             was_blind = d.get("blind", False)
             log(f"brake  cwd={cwd} [escalated from throttle] "
                 f"{d.get('reason', '')} "
-                f"{model_tag(policy, entry, caller, override)}")
+                f"{tag()}")
         elif d.get("blind", False) != was_blind:
             # Crossing between "over the line" and "cannot see" mid-brake is a
             # material change in why we are stopped; record it.

@@ -117,9 +117,11 @@ niceclaude watch                       # the poller (run it under systemd, a
 That is the whole setup. `claude` is then launched normally, from anywhere — the
 hook is registered once and every session consults the policy, so turning pacing
 on or off is only ever `niceclaude on` / `niceclaude off`. Folders with no
-matching rule are untouched: the hook answers *"is this folder paced?"* from
-`policy.json` alone, with no snapshot read, no subprocess and no network, so it
-is a genuine no-op there (~20ms).
+matching rule are not paced: the hook answers *"is this folder paced?"* from
+`policy.json` alone. The one thing that still applies there is the
+[global reserve](#a-ceiling-on-every-window-the-global-reserve), which reads
+the snapshot already on disk and almost never refreshes it, so an unpaced tool
+call still costs about 20ms.
 
 Every command has a full page. `niceclaude help on` (or `niceclaude on --help`)
 says what the command does and what it reads and writes, describes each argument
@@ -190,8 +192,10 @@ exempted, and would therefore silently pace foreground work.
 
 The constraint is real. The conclusion was not, for two reasons:
 
-- **The hook is already a no-op where no rule matches.** It resolves the folder
-  policy first, from `policy.json` alone. That ordering exists for a different
+- **The hook does not pace where no rule matches.** It resolves the folder
+  policy first, from `policy.json` alone, and only the global reserve -- a
+  ceiling at `100 - reserve` percent of a window, 96% by default -- applies
+  there. That ordering exists for a different
   reason — getting it wrong made unpaced folders pay a ~2s `/usage` refresh per
   tool call whenever the snapshot was stale — but it also means a global install
   changes nothing outside the folders you explicitly named.
@@ -228,10 +232,20 @@ effect on an already-running agent at its next checkpoint. No restart.
 ### Pacing everything, and what `global` actually does
 
 `niceclaude global off` / `global on` is a **master kill switch only**. `off`
-suspends every rule at once; `on` restores them. It never *enables* pacing
-anywhere — a folder is paced if and only if some rule matches it, and `global`
-just gates whether those rules are consulted. It defaults to on, so `global on`
-is only ever an undo for a previous `global off`.
+suspends every rule, and the global reserve, at once; `on` restores them.
+`global reserve-only` suspends the rules but keeps the reserve. It never
+*enables* pacing anywhere — a folder is paced if and only if some rule matches
+it, and `global` just gates whether those rules are consulted. It defaults to
+on, so `global on` is only ever an undo for a previous `off` or
+`reserve-only`.
+
+The switch is **per account**: it lives in the account's `override.json`,
+beside its snapshot, so suspending pacing for one account leaves the others
+paced (under `NICECLAUDE_DIR` every account shares it, as they share the
+override). Older versions kept it in `policy.json` as `global.enabled`; that
+is still honoured, and `false` there still turns every account off.
+`niceclaude global on` clears it, which turns every such account back on, and
+says so. `status` names which level is off.
 
 To pace everything, pace a folder that contains it. The filesystem root is a
 valid rule and works as a catch-all:
@@ -300,7 +314,12 @@ niceclaude override-off-clear        # back to every rule's own --enforce
   (`week: was forced off, now forced on`).
 - **It only changes what already-paced folders enforce.** A folder with no
   rule, or an `off` rule, stays unpaced under `override-on`, and `global off`
-  still releases everything. A folder left enforcing nothing runs free.
+  still releases everything. A folder left enforcing nothing runs free of
+  pacing.
+- **It does not lift the global reserve.** `override-off week` stops the
+  weekly *pace line* holding work back, but the week still holds at
+  `100 - reserve` percent used. To burn past that too, set `niceclaude
+  reserve 0` for the burn and put it back afterwards (see below).
 - **It is per account.** The override lives in the account's own data
   directory, next to `state.json`, not in the shared `policy.json`: forcing
   the week off to burn one account toward its reset must not let another
@@ -321,6 +340,65 @@ the overridden rows read `forced off` (or `forced on`). A forced-off row is
 still priced (`would hold 1d02h`), so you can see how hard that line will bite
 before clearing the override. Each change is logged to `hook.log` as
 `override`.
+
+## A ceiling on every window: the global reserve
+
+Pacing protects only the folders you named. Any other session -- every ad-hoc
+`claude` in a new project -- could run the week, or a model's bucket, to 100%
+and lock the account out of everything until it resets. The global reserve is
+the floor of headroom nothing spends by accident:
+
+```bash
+niceclaude reserve        # reserve: 4 (any window at >= 96% used holds until it resets)
+niceclaude reserve 10     # hold every window at 90% used
+niceclaude reserve 0      # off
+```
+
+A window whose reported usage is at or above `100 - reserve` percent holds
+every tool call it applies to **until that window resets**, in every folder,
+paced or not. It watches the session, the week, and each per-model bucket.
+A per-model bucket holds only calls made by that model, whatever the folder's
+rule declares: with Fable at the line, Sonnet and Opus still run. A rule's
+`--enforce`, the override, and `max_delay` do not narrow it or cut it short;
+`global off` suspends it with pacing, and `global reserve-only` keeps it
+while suspending pacing. The default is 4, and 0 turns it off. It is one
+number for the whole install, kept in `policy.json`, shared by every account.
+
+In a folder nothing paces the hook reads the snapshot on disk but almost
+never refreshes it: only when there is none (or it is another account's),
+or when it is older than 180s and some window's last reading is within 20
+points of the line (76% at the default), or when a window held at the line
+passes its reset, so the hold ends with a look at the new window. With no
+reading at all and the
+refresh failing, the call is held for `blind_delay` (4 minutes by default,
+from `defaults`) and then let through.
+
+`status` shows the reserve in its header. In an unpaced folder it lists the
+windows the reserve watches, and a window at the line reads `RESERVE` with
+how long it holds:
+
+```
+no pacing here, so only the reserve can hold; it watches:
+  session                 10% used | clear
+  week:all models         97% used | RESERVE  | holds until reset, 1d10h
+```
+
+A reserve hold is logged as a `brake` whose reason starts `reserve`, e.g.
+`reserve week:all models 97% >= 96`, and its `release` reads `reserve-off`
+(set to 0) or `reserve-cleared` (the window reset).
+
+The free-reset workflow therefore lifts both lines, and puts both back:
+
+```bash
+niceclaude override-off week,model   # stop the weekly pace lines holding work back
+niceclaude reserve 0                 # ...and the ceiling at 96%
+# ... reset lands ...
+niceclaude override-off-clear
+niceclaude reserve 4
+```
+
+While an override forces a window off that the reserve still guards, the
+OVERRIDE banner says so.
 
 ## Holding fan-outs to a higher bar
 

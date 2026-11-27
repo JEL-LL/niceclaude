@@ -830,7 +830,8 @@ machinery beyond that.
 
 Detection is lazy and cheap. `wants_detection` gates it to a paced `detect`
 rule that enforces `model`, after `paced_entry`, so an unpaced folder never
-opens a transcript. `run` tries it at most once per invocation, because a
+opens a transcript for pacing (the global reserve, §26, opens one only when a
+per-model bucket is at its line). `run` tries it at most once per invocation, because a
 frozen agent cannot change model while frozen. The backwards read
 (`_last_model`) gives up after `DETECT_CAP` (8 MiB) and returns None, and
 `detect_model` never raises: an exception would fail the hook open.
@@ -1143,6 +1144,8 @@ the plan left to implementation.
 result runs free: `decide` returns before its no-usable-buckets branch, which
 would otherwise brake blind on every call, and `run` returns `override` before
 it reads the snapshot, so a folder enforcing nothing never pays for a refresh.
+(With the global reserve on, §26, such a folder reads the snapshot under the
+reserve's own refresh rule instead.)
 `wants_detection` and `model_tag` read the same effective set, so a forced-on
 `model` under `detect` is detected per call and a forced-off one is not.
 
@@ -1155,7 +1158,9 @@ applied at the two exits a change can cause, the not-braked exit and the
 soft (band cap) exit; otherwise each keeps its normal label. The
 `max_delay` and `blind_delay` releases keep theirs regardless, being caps
 that release whatever the override did. An override that leaves nothing
-enforced returns `override` before the snapshot is read. The real `decide`,
+enforced is labelled `override` without that rule: before the snapshot is
+read with the reserve at 0, and at the not-braked exit with it on (§26). The
+real `decide`,
 and the `band-release-after-descent` label, see only the latches of windows
 still enforced; the counterfactual sees every latch the invocation earned,
 since it asks about the hold as it began.
@@ -1163,7 +1168,9 @@ since it asks about the hold as it began.
 **It cannot pace anything.** `paced_entry` (the `global.enabled` check, then
 the rule) runs first and the override is read only after it matched, so `off`
 folders, unmatched folders and `global off` are untouched, and an unpaced
-folder never opens the file.
+folder never opens the file. (Since §26 the file also holds the account's
+`global` switch, so `run` reads it in every folder while the global reserve
+is on; its forced windows still change only a paced rule's set.)
 
 **Per account, not in `policy.json`.** Rules are about folders and shared;
 an override is about one account's budget. It lives at
@@ -1212,3 +1219,149 @@ Rejected:
 - *Letting an emptied set fall back to everything,* as a malformed `enforce`
   does. That fallback exists for broken config; an override emptying the set
   is a deliberate choice (D4).
+
+## 26. A global reserve on every window, and a per-account `global` switch
+
+Pacing protects only folders with a rule. An unpaced folder, which is every
+ad-hoc session, could run a week or a model's bucket to 100% and lock the
+account out of everything until the reset. The reserve is a floor of
+headroom nothing spends by accident. The settled design is `reserve-plan.md`
+(R1-R6); what follows is the shape and the choices the plan left open.
+
+**The rule.** `global.reserve` in `policy.json`, one number for the install
+(shared by every account), default `DEFAULT_RESERVE` (4), 0 for off. A window
+holds when its REPORTED `pct >= 100 - reserve`, not `pess`, so "status says
+96%, it freezes" at the default. The hold runs until that window's
+`resets_epoch`; several at once, until the last. It applies in every folder,
+to `session`, `week:all models` and each per-model bucket, and nothing
+narrows it: not a rule's `--enforce`, not `override-off`, not `max_delay`. To
+burn past it before a free reset the user sets `niceclaude reserve 0` and
+back.
+
+**One computation.** `_shared.reserve_scan` judges every usable bucket
+against the line, and `reserve_applies` says whether a row binds a caller.
+`hook.decide` folds the result into its verdict through `with_reserve`, so a
+paced folder has one hold, not two, taking the later wake (trap 3). `status`
+reads the same rows for its RESERVE marks and asks `decide` for its verdict
+(trap 4). A reserve hold in a folder nothing paces is a full verdict with
+`paced` False and `braked` True, every key the hold loop reads present
+(trap 2); the bare `{"paced": False}` is returned only when nothing holds.
+Every full verdict carries `reserve`, saying whether the reserve is part of
+the hold.
+
+**Per-model buckets, as under `--model detect`, whatever the rule says.** A
+bucket at the line holds only a caller whose detected family matches it
+(`model_matches`), so Fable at 97% leaves Sonnet and Opus running. Detection
+is lazy: `run` opens the transcript only when some per-model bucket is at
+the line (`reserve_wants_model`), at most once per invocation as before. An
+undetectable caller is bound by no per-model bucket, which is what
+`--model detect` already does with an unknown model (model-detection D1);
+session and week still bind it. So does a `SubagentStart`, where detection
+never looks (D2): the subagent's first tool call is what gets held.
+
+**What holds, and what is blind.** A row at the line with its reset ahead
+holds until that reset, and is a supported wake. A row at the line with no
+reset ahead to wait for -- no reset clause, a window whose clause puts its
+start in the future, or inside the `RESET_JITTER` slack past its printed
+reset -- re-checks on the chunk and supports nothing, so a hold resting only
+on such rows is blind and `blind_delay` ends it (THE BLIND RULE, §22).
+A void reading at the line (the window rolled since, §23) is blind as well,
+and forces a refresh, which is R2's "a refresh is due; if none can be had,
+the hold is blind". A void reading below the line, and an unusable bucket,
+hold nothing: they are not readings (trap 6). Beside a hard pacing hold an
+unsupported reserve row changes nothing, so the verdict is left as pacing
+made it, `reserve` False, and `hook.log` names the hold actually in force.
+
+**`max_delay` does not cut it short** (*implementer default*). While some
+reserve row has its reset ahead, `with_reserve` clears the verdict's
+`max_delay`; once the reserve clears, the next pass restores it, measured
+from the same `brake_start`, so a pacing hold beside it then releases at once
+if its own cap has passed. A blind reserve hold keeps `max_delay` and
+`blind_delay`, like any other blind hold: there is no reading for the reserve
+to be absolute about.
+
+**The global switch gets a third state, and becomes per account.**
+`on` (pacing and the reserve), `off` (both: still the one switch that turns
+the tool off), `reserve-only` (pacing suspended, the reserve kept). The
+account's state is the `global` key of its `override.json`, with
+`global_since`; missing, unknown, or in a file `override_sets` rejects, it
+reads `on`, which fails toward pacing. The legacy shared `global.enabled` in
+`policy.json` is still read: false turns every account off. `global off` and
+`global reserve-only` write only the account's key; `global on` writes it
+`on` and removes the shared flag (missing means on, and nothing writes it
+false any more), and says so when that turns other accounts back on.
+`_shared.global_state` is the one resolver, so `status` names the level that
+is off. `override-*` carries the key over when it rewrites the file. Under
+`NICECLAUDE_DIR` the switch is shared, as the override is (§25).
+`uninstall` keeps it and names a switch that is not `on`.
+
+**The hot path.** `run` reads `policy.json` first. The shared flag false
+returns at once; so does an unpaced folder with the reserve at 0. Only then
+is `override.json` read, now in every folder while the reserve is on, and an
+account switched `off` returns before the snapshot. So with the reserve at 0
+or the global state off, an unpaced folder reads `policy.json` (and, for the
+account's own `off`, `override.json`) and no snapshot. Measured as a
+subprocess against an unpaced folder with a fresh snapshot, median of 400
+interleaved runs: 24.01ms before and 24.17ms after at the default reserve,
+24.00ms and 24.02ms with the reserve at 0. No import was added.
+
+**Freshness where nothing paces (R5),** in `hook.reserve_refresh_due`, kept
+apart from the paced rule. A missing or foreign snapshot, one with no
+timestamp, or one with no usable window is refreshed; if that fails, the
+reserve holds blind (`NO_READING`) and `blind_delay` from `defaults` lets
+the call through. A snapshot older than `MAX_STALE` is refreshed only when
+some window's last reading is within `RESERVE_NEAR` (20) points under the
+line, `100 - reserve - RESERVE_NEAR <= pct < 100 - reserve`; one already at
+the line holds on the stale reading. A window at the line whose printed
+reset has passed, in a snapshot sampled before that reset, is refreshed at
+once (`hook.reserve_reset_due`, applied in every folder, paced or not, to
+reserve rows only; pacing's buckets keep pacing's rule): that is the moment
+a reserve hold on it ends, and inside the
+`RESET_JITTER` slack `bucket_pace` does not yet call the reading void, so
+neither staleness nor expiry would ask. A sample taken after the reset stops
+the asking, so a successful refresh is not repeated every chunk; a failing
+one follows `run`'s backoff (`REFRESH_BACKOFF`), and the row, having no
+reset ahead, holds blind until `blind_delay` lets the call through -- at
+the reset plus `blind_delay` (240s) at the defaults, re-trying the refresh
+on the backoff meanwhile. A window that rolled since an at-or-near reading
+is refreshed on the first pass, and later only once the file is stale, so a
+hold does not re-run a subprocess every chunk. Paced folders otherwise keep
+their own rule, and the reserve reads the same snapshot.
+
+Two readings of R5 that the plan left open:
+
+- *Every per-model bucket counts toward that refresh, whoever the caller.*
+  Telling them apart needs the transcript, which R3 opens only for a bucket
+  at the line. The cost is a refresh a non-matching caller might have
+  skipped, at most once per `MAX_STALE` while refreshes succeed.
+- *A stale reading inside the zone whose refresh fails is used as it is,*
+  not held blind. R5 names only a missing or foreign snapshot as blind, and
+  a blind hold on every call in every folder whenever the network is down
+  and some window is above 76% at the default would be the stall §22 exists
+  to prevent. A stale reading already at the line still holds.
+
+**Release labels.** A reserve hold's release reads `reserve-off` when the
+reserve was set to 0 and `reserve-cleared` when its window cleared; the
+kill switch keeps `unpaced`, and an override that emptied the set keeps
+`override`. A reserve brake's reason starts `reserve`, e.g.
+`reserve week:all models 97% >= 96`, so `grep ' brake '` still counts it and
+the paired brake/release invariant holds.
+
+**Smaller choices**, the plan's implementer defaults: the verb is
+`niceclaude reserve <percent>`, bare printing the value; `reserve-only` is
+the third state's name; the CLI refuses a reserve above `RESERVE_MAX` (99),
+and a hand-edited `policy.json` clamps to it, so a fresh window at 0% never
+holds; `DEFAULT_POLICY` carries no `reserve` key, so the default applies to
+new and old installs alike. The test suite pins `NICECLAUDE_BIN` to a path
+that does not exist (`tests/conftest.py`), because a test that runs the hook
+in an unpaced folder with no snapshot would otherwise spawn the real
+`niceclaude refresh`.
+
+Rejected:
+
+- *Comparing `pess`.* It would freeze at a displayed 95 under a reserve of 4.
+- *A separate on/off switch for the reserve.* 0 is off.
+- *Letting the rule's `--enforce` or the override narrow it.* The reserve is
+  the one ceiling that holds whatever a folder or an account has relaxed.
+- *A second hold loop for the reserve in paced folders.* One verdict, one
+  hold, the later wake.

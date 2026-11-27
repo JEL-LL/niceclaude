@@ -41,6 +41,12 @@ pct+1 leaves under one quantum of headroom, so the next tick crosses again.
 That asymmetry is what `band` exists to correct -- see harness/design-decisions
 section 4a.
 
+The global reserve
+------------------
+Whatever the rules say, a window at or above `100 - reserve` percent used
+holds every call it applies to until it resets, in every folder, paced or
+not (`niceclaude reserve`; design decision 26).
+
 Architecture
 ------------
 This process is tier 2: it polls, logs, and publishes a raw usage snapshot to
@@ -70,8 +76,10 @@ from ._shared import (  # noqa: E402
     ROOT_DIR, VALID_ENFORCE,
     SETTINGS_PATH,
     MAX_STALE, STALL_MARKER_PATH, STATE_PATH, WINDOW_SECONDS, account_paths,
-    account_slug, blind_delay_of, bucket_pace, enforce_sets, model_matches,
+    account_slug, account_switch, blind_delay_of, bucket_pace, coerce_num,
+    enforce_sets, global_state, model_matches,
     norm_path, normalize_enforce, off_or_num, override_sets, path_within,
+    RESERVE_MAX, reserve_applies, reserve_of, reserve_scan, shared_enabled,
 )
 
 # "Current session: 11% used · resets Aug 14, 8:10pm (UTC)"
@@ -1755,6 +1763,10 @@ def cmd_uninstall():
     if override_banner():
         print(f"this account's window override is kept too ({OVERRIDE_PATH}); "
               f"`niceclaude override-off` with no argument shows it")
+    switch = account_switch(read_override()[0])
+    if switch != "on":
+        print(f"this account's global switch ({switch}) is kept too "
+              f"({OVERRIDE_PATH}); `niceclaude global on` clears it")
     return 0
 
 
@@ -2049,11 +2061,109 @@ def cmd_off(path):
     return 0
 
 
-def cmd_global(enabled):
+def write_override_key(raw, key, value, now):
+    """Rewrite override.json with `key` set to `value` (and `<key>_since` to
+    `now`), keeping everything else a readable file held. An unreadable one
+    is replaced, as `override-*` replaces it."""
+    record = dict(raw) if isinstance(raw, dict) else {"off": [], "on": []}
+    record[key] = value
+    record[f"{key}_since"] = now
+    write_atomic(OVERRIDE_PATH, json.dumps(record, indent=2))
+
+
+def cmd_global(state):
+    """`global on|off|reserve-only`, for this account (design decision 26).
+
+    `off` and `reserve-only` write only this account's switch, in its
+    override.json. `on` writes it `on` and also clears the legacy shared
+    flag in policy.json, which turns every account it had suspended back on;
+    the command says so when it does.
+    """
+    raw, unreadable = read_override()
+    if unreadable:
+        print(f"note: replacing an unreadable {OVERRIDE_PATH}")
+    write_override_key(raw, "global", state, time.time())
     pol = load_policy()
-    pol.setdefault("global", {})["enabled"] = enabled
+    block = pol.get("global")
+    shared_was_off = not shared_enabled(pol)
+    if state == "on" and isinstance(block, dict) and "enabled" in block:
+        # Removed rather than set true: missing means on, and nothing writes
+        # it false any more.
+        del block["enabled"]
+        save_policy(pol)
+    what = {"on": "pacing and the reserve are on",
+            "off": "pacing and the reserve are suspended",
+            "reserve-only": "pacing is suspended; the reserve still holds"}
+    who = (f"every account sharing {DATA_DIR} (NICECLAUDE_DIR)"
+           if os.environ.get("NICECLAUDE_DIR")
+           else f"account {hook.describe_key(ACCOUNT_KEY)}")
+    print(f"global = {state} for {who}: {what[state]}")
+    if shared_was_off and state == "on":
+        print("the shared switch in policy.json was off, suspending every "
+              "account; it is cleared, so every account whose own switch is "
+              "on is on again")
+    elif shared_was_off:
+        print("note: the shared switch in policy.json is off, so every "
+              "account stays off until `niceclaude global on` clears it")
+    return 0
+
+
+def reserve_meaning(pol, override):
+    """`reserve`'s line in `status` and `list`, after the label."""
+    reserve = reserve_of(pol)
+    if not reserve:
+        return "off (0)"
+    state, _level = global_state(pol, override)
+    if state == "off":
+        return f"{reserve:g}, suspended by global off"
+    return (f"{reserve:g} (any window at >= {100 - reserve:g}% used holds "
+            f"until it resets)")
+
+
+def global_meaning(pol, raw):
+    """`global`'s lines in `status` and `list`: the effective state, and
+    which level set it."""
+    state, level = global_state(pol, raw)
+    if level == "shared":
+        return [f"{'global:':<16}off -- suspended for every account by the "
+                f"shared switch in",
+                f"{'':16}policy.json (`niceclaude global on` clears it)"]
+    if state == "on":
+        return [f"{'global:':<16}on"]
+    since = _since(raw, "global")
+    text = {"off": "off for this account: pacing and the reserve suspended",
+            "reserve-only": "reserve-only for this account: pacing "
+                            "suspended, the reserve holds"}[state]
+    lines = [f"{'global:':<16}{text}"]
+    if since is not None and since <= time.time():
+        lines.append(f"{'':16}(since {human_delta(time.time() - since)} ago; "
+                     f"undo: niceclaude global on)")
+    else:
+        lines.append(f"{'':16}(undo: niceclaude global on)")
+    return lines
+
+
+def cmd_reserve(value):
+    """`reserve [PERCENT]`: print the reserve, or set it in policy.json."""
+    pol = load_policy()
+    raw, _ = read_override()
+    if value is None:
+        print(f"reserve: {reserve_meaning(pol, raw)}")
+        print("shared by every account, in every folder, paced or not; "
+              "`niceclaude reserve 0` turns it off")
+        return 0
+    n = coerce_num(value, None)
+    if n is None or not 0 <= n <= RESERVE_MAX:
+        print(f"error: the reserve is a percentage from 0 to {RESERVE_MAX} "
+              f"(100 would hold a window nobody has used), got {value!r}",
+              file=sys.stderr)
+        return 2
+    block = pol.get("global")
+    if not isinstance(block, dict):
+        block = pol["global"] = {}
+    block["reserve"] = int(n) if n == int(n) else n
     save_policy(pol)
-    print(f"global.enabled = {enabled}")
+    print(f"reserve: {reserve_meaning(pol, raw)}")
     return 0
 
 
@@ -2124,10 +2234,12 @@ def _since(raw, side):
     return None
 
 
-def override_banner(now=None):
+def override_banner(now=None, pol=None):
     """The OVERRIDE lines at the top of `status` and `list`, or [] when there
     is no override. Every output, paced folder or not, so a forgotten
-    override is the first thing read."""
+    override is the first thing read. A forced-off set the global reserve
+    still guards says so: the override never narrows the reserve (decision
+    26), and a free-reset burn stops at its line."""
     raw, unreadable = read_override()
     if unreadable:
         return [f"{'OVERRIDE:':<16}the override file is unreadable, so every "
@@ -2160,6 +2272,13 @@ def override_banner(now=None):
             lines.append(f"{'':16}(forced {side} since {when} local, "
                          f"{human_delta(now - since)} ago)")
         lines.append(f"{'':16}undo: niceclaude override-{side}-clear")
+    if off:
+        pol = load_policy() if pol is None else pol
+        reserve = reserve_of(pol)
+        if reserve and global_state(pol, raw)[0] != "off":
+            lines.append(f"{'':16}the reserve still holds "
+                         f"{window_list(off)} at >= {100 - reserve:g}% used "
+                         f"(`niceclaude reserve 0` lifts it)")
     return lines
 
 
@@ -2204,7 +2323,10 @@ def cmd_override(side, windows):
     since[side] = now if cur[side] else None
     if not cur[other]:
         since[other] = None
-    record = {}
+    # This account's `global` switch lives in the same file (decision 26)
+    # and is carried over untouched.
+    record = {k: raw[k] for k in ("global", "global_since")
+              if raw and k in raw}
     for s in ("off", "on"):
         record[s] = [w for w in DEFAULT_ENFORCE if w in cur[s]]
         record[f"{s}_since"] = since[s]
@@ -2524,22 +2646,111 @@ def describe_hold(p, enforced, chunk, band_hold=None, blind=False,
     return f"{'HOLDS' if enforced else 'would hold'} {human_delta(p['wait'])}"
 
 
+def reserve_hold_text(row, now, chunk):
+    """The hold column for a reserve_scan row at the reserve: what the hook
+    does to a caller it binds. A per-model row binds only that model's
+    callers, and says so."""
+    who = (f"{row['key'].split(':', 1)[1].strip()} calls "
+           if row["per_model"] else "")
+    if row["wake"] is not None:
+        return f"holds {who}until reset, {human_delta(row['wake'] - now)}"
+    if row["expired"]:
+        return f"holds {who}blind -- window reset since; refreshes first"
+    return (f"holds {who}-- no reset ahead, re-checks every "
+            f"{human_delta(chunk)}")
+
+
+def print_reserve_verdict(d, now):
+    """`right now:` for a verdict the reserve is part of (d['reserve'])."""
+    reason = d.get("reason", "")
+    # A blind hold ends at the tighter of the verdict's own caps; with_reserve
+    # leaves max_delay in force on a blind one.
+    blind_hold = d.get("blind_delay")
+    if d.get("max_delay") is not None:
+        blind_hold = (d["max_delay"] if blind_hold is None
+                      else min(blind_hold, d["max_delay"]))
+    if d.get("blind"):
+        print(f"right now:      HELD by the reserve, blind -- {reason}")
+        print(f"                No reset ahead to wait for; it re-checks "
+              f"every {human_delta(d.get('chunk', DEFAULT_CHUNK))}.")
+        if blind_hold is not None:
+            print(f"                It lets the call through after "
+                  f"{human_delta(blind_hold)}, and the next")
+            print("                tool call looks again.")
+        else:
+            print("                blind_delay is off: it holds until a "
+                  "usable reading appears.")
+        return
+    wake_at = d.get("wake_at", now)
+    when = datetime.fromtimestamp(wake_at).strftime("%a %H:%M")
+    print(f"right now:      HELD by the reserve -- {reason}")
+    print(f"                releases in {human_delta(wake_at - now)} ({when} "
+          f"local), when the window resets;")
+    print("                max_delay does not cut it short. `niceclaude "
+          "reserve 0` lifts it.")
+
+
+def print_reserve_watch(pol, override, key, now):
+    """In a folder nothing paces, the windows the reserve watches and
+    whether any holds, from the hook's own verdict."""
+    reserve = reserve_of(pol)
+    if not reserve or global_state(pol, override)[0] == "off":
+        return
+    st, foreign = hook.load_state(STATE_PATH, ACCOUNT_KEY)
+    rows = reserve_scan(st.get("buckets"), now, reserve)
+    print("\nno pacing here, so only the reserve can hold; it watches:")
+    if not rows:
+        what = (f"written by another account ({hook.describe_key(foreign)})"
+                if foreign is not None else "no usable snapshot yet")
+        print(f"  {what}. The hook refreshes on the next tool call; if that "
+              f"fails it")
+        print("  holds blind for blind_delay, then lets the call through.")
+        return
+    dflt = pol.get("defaults")
+    dflt = dflt if isinstance(dflt, dict) else {}
+    chunk = max(1.0, coerce_num(dflt.get("chunk", DEFAULT_CHUNK),
+                                DEFAULT_CHUNK))
+    for row in rows:
+        if row["at"]:
+            tail = f"RESERVE  | {reserve_hold_text(row, now, chunk)}"
+        elif row["expired"]:
+            tail = "clear    | window reset since this reading"
+        else:
+            tail = "clear"
+        print(f"  {row['key']:22} {row['pct']:>3.0f}% used | {tail}")
+    if any(r["at"] and r["per_model"] for r in rows):
+        print("  (a per-model RESERVE row holds only callers of that model; "
+              "the verdict below")
+        print("   is for a caller of any other model)")
+    print()
+    d = hook.decide(pol, st, key, now, override=override)
+    if d.get("reserve"):
+        print_reserve_verdict(d, now)
+    else:
+        print(f"right now:      running -- no window this caller answers to "
+              f"is at {100 - reserve:g}%")
+
+
 def cmd_status(path):
     pol = load_policy()
     key = norm_path(path)
     matched, entry = resolve(pol, key)
-    genabled = pol.get("global", {}).get("enabled", True)
     # First, and before the unpaced return: an override is about the account,
     # and one left on since last week has to be the first thing read.
-    for line in override_banner():
+    for line in override_banner(pol=pol):
         print(line)
+    override, _ = read_override()
+    gstate, glevel = global_state(pol, override)
     print(f"folder:         {key}")
     print(f"hook:           {describe_installation()}")
-    print(f"global.enabled: {genabled}")
+    for line in global_meaning(pol, override):
+        print(line)
+    print(f"reserve:        {reserve_meaning(pol, override)}")
     # Before the unpaced return: nothing in it is about this folder.
     print_account_header()
     if matched is None:
         print("matched rule:   <none>  -> NOT paced")
+        print_reserve_watch(pol, override, key, time.time())
         return 0
     dflt = pol.get("defaults", {})
     m0, m1, band = line_geometry(pol, entry)
@@ -2572,7 +2783,6 @@ def cmd_status(path):
     model = (entry.get("model") or "").lower()
     # The hook's own computation (enforce_sets), so ENFORCED here is what the
     # hook acts on. `rule` is printed beside it when the override changes it.
-    override, _ = read_override()
     rule, enforce = enforce_sets(entry, dflt, override)
     forced_off, forced_on = override_sets(override)
     print(f"matched rule:   {matched}")
@@ -2662,14 +2872,20 @@ def cmd_status(path):
     # ENFORCED/HOLDS for a folder the hook returns from immediately. The verdict
     # line below said "not paced" while the table above it said the opposite,
     # and the table is the part that gets scanned.
-    active = genabled and entry.get("paced", False)
+    active = gstate == "on" and entry.get("paced", False)
+    # The reserve's own view of every row, from the helper the hook uses.
+    reserve = reserve_of(pol) if gstate != "off" else 0
+    at_reserve = {r["key"]: r for r in reserve_scan(st["buckets"], now,
+                                                    reserve) if r["at"]}
     if not active:
         # Otherwise the rule block says `enforces session` two lines up while
         # every row reads `ignored`, which looks like a bug rather than the
         # switch being off.
-        why = "paced false" if genabled else "global.enabled false"
-        print(f"  ({why} -- nothing below is acted on; shown as it would be "
-              f"judged)")
+        why = ("paced false" if gstate == "on"
+               else "global.enabled false" if glevel == "shared"
+               else f"global {gstate} for this account")
+        print(f"  ({why} -- pacing acts on nothing below; shown as it would "
+              f"be judged)")
     # What the hook itself would decide, from this same snapshot -- asked of
     # the hook rather than recomputed, so `status` cannot claim a folder is
     # running while the hook is holding it. Asked before the table, because
@@ -2801,6 +3017,14 @@ def cmd_status(path):
                          else max(band_wake, p["wake"]))
         hold = describe_hold(p, enforced, chunk, band_hold, row_blind,
                              blind_hold, now)
+        if k in at_reserve and at_reserve[k]["wake"] is not None:
+            # At the reserve with its reset ahead, the reserve's hold is the
+            # one that applies (decision 26): it runs to the reset, which
+            # any pacing hold on the same window is clamped to. One with no
+            # reset ahead keeps pacing's mark: beside a hard pacing hold
+            # with_reserve lets it change nothing.
+            mark = "RESERVE"
+            hold = reserve_hold_text(at_reserve[k], now, chunk)
         print(f"  {k:22} {p['pct']:>3.0f}% used | {where} | "
               f"{mark:<{width}} | {hold}")
 
@@ -2810,9 +3034,20 @@ def cmd_status(path):
         print("\n  (verdict below is for a caller with no per-model bucket; a "
               "caller whose model\n   has a `per call` row above also answers "
               "to that row)")
+    if any(r["per_model"] for r in at_reserve.values()):
+        print("\n  (a per-model RESERVE row holds only callers of that model; "
+              "the verdict below\n   is for a caller of any other model)")
     print()
+    if d.get("reserve"):
+        print_reserve_verdict(d, now)
+        return 0
     if not d.get("paced"):
-        print("right now:      not paced -- the hook returns immediately here")
+        if reserve:
+            print(f"right now:      not paced -- only the reserve can hold "
+                  f"here, and nothing is at {100 - reserve:g}%")
+        else:
+            print("right now:      not paced -- the hook returns immediately "
+                  "here")
         return 0
     if not d.get("braked"):
         if not enforce:
@@ -3141,9 +3376,12 @@ def cmd_plot(out, outdir, days, m0, m1, band):
 
 def cmd_list():
     pol = load_policy()
-    for line in override_banner():
+    for line in override_banner(pol=pol):
         print(line)
-    print(f"global.enabled: {pol.get('global', {}).get('enabled', True)}")
+    override, _ = read_override()
+    for line in global_meaning(pol, override):
+        print(line)
+    print(f"reserve:        {reserve_meaning(pol, override)}")
     print(f"defaults:       {json.dumps(pol.get('defaults', {}))}")
     if not pol.get("paths"):
         print("no folders configured")
@@ -3282,8 +3520,9 @@ and running install twice updates the entry in place instead of registering
 it twice.
 
 Once registered, every session consults policy.json on every tool call. A
-folder with no matching rule costs ~20ms and is otherwise untouched, so turning
-pacing on or off is afterwards only ever `niceclaude on` / `niceclaude off`.
+folder with no matching rule costs ~20ms and is not paced (only the global
+reserve applies there: `niceclaude help reserve`), so turning pacing on or off
+is afterwards only ever `niceclaude on` / `niceclaude off`.
 Set NICECLAUDE_OFF=1 in a shell to exempt the sessions started from it.
 
 The same registration is also written as a standalone fragment (path printed)
@@ -3572,18 +3811,28 @@ examples:
 """),
 
     "global": dict(
-        summary="master switch for every folder",
+        summary="master switch for pacing and the reserve, this account",
         description="""\
-Master switch for every folder.
+Master switch for pacing and the global reserve, for this account.
 
-`global off` suspends every rule at once; `global on` restores them. It is a
-kill switch only and never enables pacing anywhere: a folder is paced if and
-only if some rule matches it, and this switch just gates whether the rules are
-consulted. It defaults to on, so `global on` is only ever the undo for an
-earlier `global off`.
+  on            pacing rules and the reserve both active (the default)
+  off           both suspended: the one switch that turns niceclaude off
+  reserve-only  pacing suspended, the reserve still holds
 
-An agent the hook is already holding re-reads policy.json every 15s while it
-waits, so `global off` frees it within that.
+It is a kill switch only and never enables pacing anywhere: a folder is paced
+if and only if some rule matches it, and this switch just gates whether the
+rules are consulted.
+
+The switch is per account, kept in this account's override.json next to
+state.json, so suspending pacing here leaves other accounts paced. Under
+NICECLAUDE_DIR every account shares that directory, and so shares the switch.
+An older shared switch, `global.enabled` in policy.json, is still honoured:
+false there turns every account off. `global on` clears it as well as setting
+this account on, which turns every account it had suspended back on, and says
+so when it does.
+
+An agent the hook is already holding re-reads the switch every 15s while it
+waits (the default chunk), so `global off` frees it within that.
 
 To pace everything, pace a folder that contains everything: `niceclaude on /`
 (or `niceclaude on C:\\`) is a valid catch-all, and `off` rules below it still
@@ -3592,7 +3841,40 @@ carve out.
         examples="""\
 examples:
   niceclaude global off            # break glass: release everything
+  niceclaude global reserve-only   # stop pacing, keep the ceiling
   niceclaude global on             # resume the rules as they were
+"""),
+
+    "reserve": dict(
+        summary="a ceiling on every window, in every folder",
+        description="""\
+The global reserve: a ceiling on every usage window, in every folder.
+
+Any window whose reported usage is at or above 100 - PERCENT holds every tool
+call it applies to until that window resets, in every folder, paced or not:
+the session, the week, and each per-model bucket. A per-model bucket holds
+only calls made by that model, as under --model detect, whatever the folder's
+rule declares, so a Fable bucket at the line still lets Sonnet and Opus run.
+Neither a rule's --enforce nor `override-off` narrows it; max_delay does not
+cut it short. A reserve hold is logged as a brake whose reason starts
+`reserve`.
+
+One number for the whole install, shared by every account, in policy.json.
+The default is 4: a window at 96% used or more holds. 0 turns it off, and is
+the way to burn past it before a free reset. `global off` suspends it with
+pacing; `global reserve-only` keeps it while suspending pacing. With no
+argument it prints the current value.
+
+In a folder nothing paces, the hook reads the snapshot but refreshes it only
+when it is missing or another account's, when it is older than 180s and
+some window sits within 20 points under the line, or when a window held at
+the line passes its reset.
+""",
+        examples="""\
+examples:
+  niceclaude reserve               # show it
+  niceclaude reserve 10            # hold every window at 90% used
+  niceclaude reserve 0             # off: burn the week before a free reset
 """),
 
     "override-off": dict(
@@ -3613,7 +3895,8 @@ forced on stops being forced on, and the move is printed. `clear` (or
 alone. With no argument it prints the current override.
 
 It never paces a folder that is not paced, and `global off` still releases
-everything. A folder left with no window enforced runs free. The override is
+everything. A folder left with no window enforced runs free of pacing; the
+global reserve still holds every window at its line. The override is
 per account: it lives in this account's data directory, next to state.json,
 so forcing the week off here does not let another account overspend its own.
 Under NICECLAUDE_DIR every account shares that directory, and so shares the
@@ -3704,7 +3987,13 @@ While this account has an override set (`override-off`, `override-on`),
 every status output starts with an OVERRIDE banner saying which windows and
 since when, paced folder or not; the enforces line shows the rule's set and
 the result, and overridden rows read `forced off` (still priced) or `forced
-on`.
+on`. A forced-off window the reserve still guards is named in the banner.
+
+The header names the global switch's state (on, off or reserve-only) and the
+level that set it, and the reserve. A window at the reserve reads RESERVE,
+with how long it holds; the verdict says HELD by the reserve. In a folder no
+rule paces, status lists the windows the reserve watches and whether any of
+them would hold.
 
 Warns when the snapshot is older than 180s, which usually means `watch` is not
 running. If NICECLAUDE_OFF is set in this shell it says so, instead of
@@ -3721,10 +4010,11 @@ examples:
         description="""\
 Show all configured folders.
 
-Prints the global switch, the `defaults` block, and every rule in policy.json
-with its settings, sorted by path. This is the whole policy; `status` explains
-how it applies to one folder. An OVERRIDE banner comes first while this
-account has windows forced on or off (`override-off`, `override-on`).
+Prints the global switch, the reserve, the `defaults` block, and every rule
+in policy.json with its settings, sorted by path. This is the whole policy;
+`status` explains how it applies to one folder. An OVERRIDE banner comes
+first while this account has windows forced on or off (`override-off`,
+`override-on`).
 """),
 
     "burn": dict(
@@ -4035,8 +4325,16 @@ def build_parser():
                    help="the folder to stop pacing; subfolders follow unless "
                         "a deeper rule overrides it")
     g = _command(sub, "global")
-    g.add_argument("state", choices=["on", "off"],
-                   help="off suspends every rule; on restores them")
+    g.add_argument("state", choices=["on", "off", "reserve-only"],
+                   help="off suspends pacing and the reserve for this "
+                        "account; reserve-only suspends pacing and keeps the "
+                        "reserve; on restores both, and clears the shared "
+                        "switch")
+    rv = _command(sub, "reserve")
+    rv.add_argument("percent", nargs="?", metavar="PERCENT",
+                    help=f"the reserve, 0 to {RESERVE_MAX}: any window at "
+                         f">= 100 - PERCENT %% used holds until it resets. "
+                         f"0 turns it off. With none, print it")
     for side in ("off", "on"):
         ov = _command(sub, f"override-{side}")
         ov.add_argument("windows", nargs="?", metavar="WINDOWS",
@@ -4141,7 +4439,9 @@ def main(argv=None):
     if a.cmd == "off":
         return cmd_off(a.path)
     if a.cmd == "global":
-        return cmd_global(a.state == "on")
+        return cmd_global(a.state)
+    if a.cmd == "reserve":
+        return cmd_reserve(a.percent)
     if a.cmd in ("override-off", "override-on"):
         return cmd_override(a.cmd[len("override-"):], a.windows)
     if a.cmd in ("override-off-clear", "override-on-clear"):

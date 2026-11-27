@@ -47,20 +47,28 @@ def no_refresh_allowed(monkeypatch):
     return calls
 
 
+# The global reserve off. With it on (the default), an unpaced folder reads
+# the snapshot and has a refresh rule of its own: tests/test_reserve.py.
+NO_RESERVE = {"reserve": 0}
+
+
 @pytest.mark.parametrize("policy", [
-    {},                                                    # no policy at all
-    {"paths": {}},                                         # no rules
-    {"paths": {"/somewhere/else": {"paced": True}}},        # rule for another tree
+    {"global": NO_RESERVE},                                # no rules at all
+    {"global": NO_RESERVE, "paths": {}},                   # no rules
+    {"global": NO_RESERVE,
+     "paths": {"/somewhere/else": {"paced": True}}},        # rule for another tree
     {"global": {"enabled": False},
      "paths": {"/work": {"paced": True}}},                  # kill switch on
-    {"paths": {"/work": {"paced": False}}},                 # explicitly unpaced
+    {"global": NO_RESERVE,
+     "paths": {"/work": {"paced": False}}},                 # explicitly unpaced
 ])
 def test_unpaced_folder_never_refreshes(state_dir, no_refresh_allowed, policy):
     """The cheap gate must come first.
 
     No snapshot exists here at all, so the pre-fix code would have treated the
-    state as stale and immediately shelled out. An unpaced folder needs no usage
-    data whatsoever.
+    state as stale and immediately shelled out. With the reserve at 0, or the
+    shared kill switch off (which suspends the reserve too), an unpaced folder
+    needs no usage data whatsoever.
     """
     write(state_dir / "policy.json", policy)
     brake_start, why = hook.run(hook.norm_path("/work"))
@@ -72,7 +80,7 @@ def test_unpaced_folder_never_refreshes(state_dir, no_refresh_allowed, policy):
 def test_unpaced_folder_does_not_even_read_the_snapshot(state_dir, monkeypatch,
                                                        no_refresh_allowed):
     """A stale snapshot on disk must not change an unpaced verdict."""
-    write(state_dir / "policy.json", {"paths": {}})
+    write(state_dir / "policy.json", {"global": NO_RESERVE, "paths": {}})
     write(state_dir / "state.json",
           {"ts_epoch": 0, "buckets": {}})          # ancient and empty
     brake_start, why = hook.run(hook.norm_path("/work"))

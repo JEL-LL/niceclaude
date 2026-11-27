@@ -833,3 +833,27 @@ materially for a folder that tunes `week.m1` low.
 
 `status` would also need to show which margins are in force per row -- the
 table already prints a line per bucket, so the column exists.
+
+## 24. Sighting: a mis-shaped `policy.json` or bucket still fails the hook open — OPEN
+
+Found while writing the global reserve (`design-decisions.md` §26), not
+fixed there. Three hand-edit or corruption shapes still raise inside
+`hook.run`, which `hook.main` catches, logs `-- failing open`, and turns into
+a call that is neither paced nor held by the reserve:
+
+- `policy.json` that parses to something other than a dict (`[]`):
+  `hook.resolve` calls `policy.get` and raises AttributeError. (The reserve's
+  own reads, `_shared.policy_global`, already tolerate it.)
+- `"paths"` that is a non-empty non-dict (`[1]`): `resolve` calls `.items()`
+  on it. An empty one is fine, because `[] or {}` is `{}`.
+- a bucket in `state.json` that is not a dict (`"session": [1]`): the pacing
+  loop in `hook._pace` hands it to `bucket_pace`, which calls `.get` on it.
+  `_shared.reserve_scan` skips such a bucket, so the reserve alone would
+  survive it, but a paced folder fails open first.
+
+Reproduced on this tree: `hook.resolve([], "/w")` and
+`hook.decide({"paths": {"/w": {"paced": True}}}, {"ts_epoch": now,
+"buckets": {"session": [1]}}, "/w", now)` both raise AttributeError.
+`cli.load_policy` also raises on a `policy.json` that is a list
+(`pol.setdefault`). The fix is the same shape as `coerce_num`'s: treat the
+unusable value as missing, in the direction that keeps pacing.

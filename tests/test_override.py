@@ -118,9 +118,12 @@ def test_a_malformed_override_leaves_the_rule_in_force():
 def test_an_emptied_set_runs_free_not_blind():
     """Trap 1. With nothing enforced, the no-usable-buckets branch would brake
     blind on every call. Shown first without the override, so the test
-    cannot pass by the snapshot happening to be readable."""
+    cannot pass by the snapshot happening to be readable. With the global
+    reserve off: it reads the snapshot whatever the override does, and holds
+    blind on an empty one (tests/test_reserve.py)."""
     now = time.time()
     pol = policy(enforce="session")
+    pol["global"]["reserve"] = 0
     blind = hook.decide(pol, {}, WORK, now)
     assert blind["braked"] and blind["blind"]
     d = hook.decide(pol, {}, WORK, now, override=ov(off=["session"]))
@@ -222,8 +225,11 @@ def opened(monkeypatch):
 
 def test_an_unpaced_folder_never_reads_the_override(hk, monkeypatch):
     """Trap 3: the hot path for an unpaced folder is unchanged -- policy.json
-    and nothing else."""
-    write(hk / "policy.json", policy())
+    and nothing else -- while the global reserve is off. With it on, the
+    account's switch in this file is read too (tests/test_reserve.py)."""
+    pol = policy()
+    pol["global"]["reserve"] = 0
+    write(hk / "policy.json", pol)
     write(hook.OVERRIDE_PATH, ov(off=["session"]))
     seen = opened(monkeypatch)
     assert hook.run(FREE) == (None, "unpaced")
@@ -240,8 +246,11 @@ def test_a_paced_folder_reads_it_after_the_policy(hk, monkeypatch):
 
 def test_an_emptied_set_returns_before_the_snapshot(hk, monkeypatch):
     """No snapshot at all, which would otherwise mean a refresh: an override
-    that leaves nothing enforced must not pay for one it would ignore."""
-    write(hk / "policy.json", policy(enforce="session"))
+    that leaves nothing enforced must not pay for one it would ignore -- with
+    the global reserve off, which would otherwise still need a reading."""
+    pol = policy(enforce="session")
+    pol["global"]["reserve"] = 0
+    write(hk / "policy.json", pol)
     write(hook.OVERRIDE_PATH, ov(off=["session"]))
 
     def no_refresh():

@@ -80,6 +80,11 @@ printf '{"cwd":"/tmp/tp","hook_event_name":"PreToolUse"}' | timeout 3 niceclaude
 | 22 | session **50%**, week 5%; `niceclaude override-off session` | `/tmp/tp` | **allow** — the override drops the hot window; `hook.log` has an `override off=session ...` line and no `brake` |
 | 23 | session **50%**, week 5%; `on /tmp/tp --model opus --enforce week`, then `niceclaude override-on session` | `/tmp/tp` | **brake** — forced on where the rule leaves it out; `status /tmp/tp` shows the OVERRIDE banner and the session row `forced on` |
 | 24 | as 23 | `/tmp/tpXTRA` | **allow** — `override-on` never paces an unpaced folder; `status /tmp/tpXTRA` still shows the banner |
+| 25 | week **97%**, session 5%, Fable 5% | `/tmp/tpXTRA` | **brake** (exit 124) — the global reserve holds an unpaced folder; `hook.log` reads `brake ... reserve week:all models 97% >= 96 model=none` |
+| 26 | as 25, run under `timeout 60` in the background; then `niceclaude reserve 0` | `/tmp/tpXTRA` | **allow within one chunk** (15s) of the command; `hook.log` ends `release ... (reserve-off)` |
+| 27 | session **50%**, week 5%; `niceclaude global reserve-only` | `/tmp/tp` | **allow** — pacing suspended; `status /tmp/tp` reads `global: reserve-only for this account` |
+| 28 | as 27, but week **97%** | `/tmp/tp` | **brake** (exit 124) — `reserve-only` keeps the reserve |
+| 29 | no `state.json`; `"defaults": {"blind_delay": 5}` hand-set in `policy.json`; `NICECLAUDE_BIN=/bin/false`, `timeout 15` | `/tmp/tpXTRA` | **allow after ~5s** — no reading of this account, the refresh fails, so the reserve holds blind; `hook.log` reads `reserve: no reading of this account's usage` then `(blind-release)` |
 
 Cases 20 and 21 are the only ones here whose fixture has a deadline: the
 session is over its line for 22s after you write it, and then its own brake
@@ -163,7 +168,22 @@ the agent, replace and cross-direction semantics, each clear touching only
 its own direction, two `CLAUDE_CONFIG_DIR`s keeping separate files, and the
 `status` / `list` banner and row marks.
 
-Latency should be **~20ms** for every allow case except 13, 14 and 17–21.
+Cases 25–29 re-check the global reserve (`design-decisions.md` §26). The
+Setup fixture's Fable 99% is at the reserve's line too, which is why cases
+2–4, 6 and 7 still allow: with no transcript in the payload the caller's
+model is unknown, and a per-model bucket binds only a caller of its own
+model. Write each fixture just before driving the hook. Put things back
+afterwards with `niceclaude reserve 4`, `niceclaude global on`, and the
+`defaults` edit undone. The automated cover is `tests/test_reserve.py`: the
+default and the clamp, holding at exactly `100 - reserve` and not one below,
+unpaced and paced folders, a window `--enforce` omits, `override-off` not
+exempting, per-model buckets under every rule model setting, void and
+unusable buckets, the three global states at both levels, release when set
+to 0 mid-hold, R5's refresh rule, the blind hold on a missing or foreign
+snapshot, lazy detection, no snapshot read with the reserve at 0 or global
+off, and the CLI and `status` surfaces.
+
+Latency should be **~20ms** for every allow case except 13, 14, 17–21 and 29.
 
 ---
 
@@ -239,5 +259,6 @@ niceclaude off /tmp/tp
 niceclaude global on
 niceclaude override-off-clear
 niceclaude override-on-clear
+niceclaude reserve 4
 rm -rf /tmp/tp /tmp/tpXTRA
 ```

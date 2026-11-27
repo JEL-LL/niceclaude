@@ -32,6 +32,13 @@ _TMP = tempfile.gettempdir()
 os.environ["NICECLAUDE_DIR"] = os.path.join(_TMP, "niceclaude-pytest")
 os.environ["CLAUDE_CONFIG_DIR"] = os.path.join(_TMP, "niceclaude-pytest-claude")
 os.environ.pop("NICECLAUDE_OFF", None)   # a developer's shell must not skew the suite
+# The hook's self-heal runs `$NICECLAUDE_BIN refresh`, falling back to the
+# `niceclaude` on PATH, which runs the real `claude`. The global reserve reads
+# the snapshot in folders nothing paces, so any test that runs the hook with no
+# snapshot would otherwise spawn it. A path that does not exist fails at once
+# (refresh_snapshot catches the error and reports a failed refresh); a test
+# that wants a refresh to succeed monkeypatches refresh_snapshot.
+os.environ["NICECLAUDE_BIN"] = os.path.join(_TMP, "niceclaude-pytest-no-bin")
 
 import pytest  # noqa: E402
 

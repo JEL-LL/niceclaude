@@ -13,6 +13,40 @@ refactors and internal cleanups do not need a line at all.
 
 ## Unreleased
 
+### Behaviour change: a ceiling on every window, in every folder
+
+- **New: the global reserve, on by default at 4.** Any usage window whose
+  reported percentage is at or above `100 - reserve` -- 96% at the default
+  -- now holds every tool call it applies to until that window resets, **in
+  every folder, including folders with no rule**. On upgrade, an existing
+  install that paced nothing becomes subject to that ceiling: an ad-hoc
+  session that would have run the week to 100% now stops at 96%. That is
+  intended. `niceclaude reserve 0` turns it off; `niceclaude reserve <n>`
+  moves it. It watches the session, the week and each per-model bucket; a
+  per-model bucket holds only calls made by that model. A rule's
+  `--enforce`, `override-off` and `max_delay` do not narrow it or cut it
+  short, so the free-reset burn is now `override-off week,model` **and**
+  `reserve 0`. A reserve hold is logged as a `brake` whose reason starts
+  `reserve`; its release reads `reserve-off` or `reserve-cleared`.
+- **An unpaced folder now reads the snapshot** while the reserve is on, and
+  this account's `override.json`. It refreshes only when there is no reading
+  of this account (none, or another account's), or when the snapshot is older
+  than 180s and some window is within 20 points of the line, or when a window
+  held at the line passes its reset (which ends that hold). With no reading
+  and the refresh failing, the call is held for `blind_delay` (4 minutes by
+  default), then let through. With the reserve at 0, an unpaced folder reads
+  `policy.json` alone, as before.
+- **`niceclaude global` is per account, with a third state.** `global off`
+  and the new `global reserve-only` (pacing suspended, the reserve kept) are
+  stored in this account's `override.json`, so they no longer suspend other
+  accounts. `global off` now suspends the reserve as well as every rule. The
+  old shared `global.enabled: false` in `policy.json` is still honoured and
+  still turns every account off; `global on` clears it, and says so when
+  that turns other accounts back on.
+- `status` and `list` show the global state (and which level set it) and the
+  reserve. In an unpaced folder `status` lists the windows the reserve
+  watches; a window at the line reads `RESERVE` with how long it holds.
+
 ### Upgrading: stop every daemon first
 
 **Stop every daemon before upgrading.** A default-account daemon, and any

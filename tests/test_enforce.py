@@ -101,8 +101,10 @@ def test_model_bucket_can_be_enforced_alone():
 
 
 def test_model_bucket_excluded_when_not_enforced():
+    # 95, under the global reserve's line at the default (100 - 4): at it,
+    # the reserve would hold whatever --enforce says (test_reserve.py).
     d = decide(policy(enforce="session", model="fable"),
-               state(session_pct=1, week_pct=99, fable_pct=99))
+               state(session_pct=1, week_pct=95, fable_pct=95))
     assert d["braked"] is False
 
 
@@ -121,6 +123,6 @@ def test_fanout_reserve_still_applies_within_the_chosen_windows():
     windows this folder answers to."""
     pol = {"paths": {"/w": {"paced": True, "model": "opus",
                             "enforce": "session", "fanout_reserve": 60}}}
-    st = state(session_pct=40, week_pct=99)
+    st = state(session_pct=40, week_pct=95)    # under the reserve's line
     assert decide(pol, st, event="PreToolUse")["braked"] is False
     assert decide(pol, st, event="SubagentStart")["braked"] is True

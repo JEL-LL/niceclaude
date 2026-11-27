@@ -326,6 +326,25 @@ DEFAULT_BAND_DELAY = 180
 # not -- is untouched: that is max_delay's business.
 DEFAULT_BLIND_DELAY = 240
 
+# The global reserve, in percentage points (design decision 26): a ceiling on
+# every window, in every folder, paced or not. A window whose REPORTED pct is
+# at or above `100 - reserve` holds every caller it applies to until that
+# window resets. One number for the whole install, under `global.reserve` in
+# policy.json; a missing key means this, and 0 turns it off.
+DEFAULT_RESERVE = 4
+
+# The highest reserve a hand-edited policy.json can set. At 100 the line would
+# sit at 0% and hold a window nobody has touched; clamped here it sits at
+# `100 - RESERVE_MAX`, above a fresh window's 0%. The CLI refuses 100 or more.
+RESERVE_MAX = 99
+
+# In a folder nothing paces, a snapshot older than MAX_STALE is refreshed only
+# when some window's last reading is within this many points under the
+# reserve line: `pct >= 100 - reserve - RESERVE_NEAR` (reserve-plan.md R5).
+# Below that the stale reading is used as it is, so an unpaced folder almost
+# never pays for a refresh.
+RESERVE_NEAR = 20
+
 # What `install` registers as the hook's `timeout`, in seconds. This is the
 # REAL ceiling on any hold: the harness kills the hook when it expires, the
 # agent takes its tool call unpaced, and nothing is logged -- the killed process
@@ -587,6 +606,119 @@ def model_matches(bucket_key, model):
         return False
     words = label.replace("(", " ").replace(")", " ").replace("-", " ").split()
     return model.lower() in words
+
+
+# --- the global switch and the global reserve (design decision 26) ----------
+
+# The states of `niceclaude global`: pacing and the reserve both on; both off;
+# pacing off with the reserve kept.
+GLOBAL_STATES = ("on", "off", "reserve-only")
+
+
+def policy_global(policy):
+    """policy.json's `global` block, or {} when it is missing or not a dict."""
+    block = policy.get("global") if isinstance(policy, dict) else None
+    return block if isinstance(block, dict) else {}
+
+
+def shared_enabled(policy):
+    """The legacy shared switch, `global.enabled` in policy.json. False turns
+    every account off; true or missing leaves it to each account."""
+    return bool(policy_global(policy).get("enabled", True))
+
+
+def account_switch(override):
+    """This account's own `global` state, from its parsed override.json.
+
+    Missing means "on". So does a file override_sets rejects, as the rest of
+    it is then read as no override: a damaged file fails toward pacing.
+    """
+    if not isinstance(override, dict) or override_sets(override) is None:
+        return "on"
+    value = override.get("global")
+    return value if isinstance(value, str) and value in GLOBAL_STATES else "on"
+
+
+def global_state(policy, override):
+    """(state, level): the effective global switch for this account.
+
+    "off" at level "shared" when policy.json's flag is false, whatever any
+    account says; otherwise the account's own state at level "account".
+    The hook and `status` both call this, so they cannot disagree.
+    """
+    if not shared_enabled(policy):
+        return "off", "shared"
+    return account_switch(override), "account"
+
+
+def reserve_of(policy):
+    """The reserve in force, in points: `global.reserve`, coerced, missing
+    meaning DEFAULT_RESERVE, clamped to 0..RESERVE_MAX."""
+    value = coerce_num(policy_global(policy).get("reserve", DEFAULT_RESERVE),
+                       DEFAULT_RESERVE)
+    return min(max(value, 0), RESERVE_MAX)
+
+
+def is_per_model(key):
+    """Is snapshot key `key` a per-model weekly bucket (`week:Fable`), which
+    binds only callers of that model, rather than one every caller answers
+    to (`session`, `week:all models`)?"""
+    low = key.lower()
+    return low.startswith("week:") and low != "week:all models"
+
+
+def reserve_scan(buckets, now, reserve):
+    """Every usable window in `buckets`, judged against the reserve line.
+
+    One computation for the hook and `status`. Returns a list of dicts:
+
+        key        the snapshot key
+        pct        the REPORTED percentage (not bucket_pace's pess)
+        per_model  is_per_model(key)
+        at         pct >= 100 - reserve
+        expired    the window rolled since the reading (bucket_pace), so the
+                   pct is void: it says nothing about the window now running
+        wake       the window's reset, when it is at the line, live, and that
+                   reset is still ahead -- the instant a hold on it ends.
+                   None otherwise, including a reading with no reset clause,
+                   one whose window has not begun, and one inside the
+                   RESET_JITTER slack past its own printed reset
+        resets     the bucket's resets_epoch when it is a number, else None
+
+    A bucket bucket_pace cannot read (no usable pct), or that is not a dict,
+    is left out: it is no reading. Nothing is `at` while the reserve is 0.
+    Never raises on a damaged snapshot.
+    """
+    if not isinstance(buckets, dict):
+        return []
+    line = 100 - reserve
+    rows = []
+    for key, b in buckets.items():
+        if not isinstance(key, str) or not isinstance(b, dict):
+            continue
+        p = bucket_pace(b, now, DEFAULT_M0, DEFAULT_M1)
+        if p is None:
+            continue
+        at = reserve > 0 and p["pct"] >= line
+        resets = b.get("resets_epoch")
+        # p["elapsed"] is None for no clause and for a window not yet begun;
+        # in the jitter slack the reset is behind us. None of those has a
+        # reset ahead to wait for.
+        live = (not p["expired"] and p["elapsed"] is not None
+                and isinstance(resets, (int, float)) and resets > now)
+        rows.append({"key": key, "pct": p["pct"], "per_model": is_per_model(key),
+                     "at": at, "expired": p["expired"],
+                     "wake": resets if at and live else None,
+                     "resets": resets if isinstance(resets, (int, float))
+                     else None})
+    return rows
+
+
+def reserve_applies(row, family):
+    """Does reserve_scan row `row` bind a caller of model `family` (or None,
+    unknown)? Every caller answers to a shared window; a per-model one binds
+    only callers of its own model, as under `--model detect`."""
+    return not row["per_model"] or model_matches(row["key"], family)
 
 
 def norm_path(p):

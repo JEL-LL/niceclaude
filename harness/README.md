@@ -22,6 +22,7 @@ Everything here is technical and public-safe.
 | `expired-window-plan.md` | Plan for voiding a reading whose window has rolled, rather than extrapolating it (`design-decisions.md` §23) |
 | `per-bucket-latch-plan.md` | Plan for owing a descent to the bucket that earned it, instead of to every banded bucket (`design-decisions.md` §24) |
 | `override-plan.md` | Plan for `override-on` / `override-off`, a per-account switch forcing windows on or off in every paced folder (`design-decisions.md` §25) |
+| `reserve-plan.md` | Plan for the global reserve, a ceiling at `100 - reserve` percent on every window in every folder, and the per-account `global` switch with its `reserve-only` state (`design-decisions.md` §26) |
 
 ## The one-paragraph summary
 
@@ -41,7 +42,8 @@ niceclaude watch          tier 2, a daemon: polls `claude -p /usage` every 60s,
 
 niceclaude-hook           tier 1, the hot path: runs on every PreToolUse and
                           SubagentStart, resolves this folder's policy, does
-                          the pace-line arithmetic, sleeps if hot. ~20ms.
+                          the pace-line arithmetic and the global reserve,
+                          sleeps if hot. ~20ms.
 
 niceclaude on/off/status  policy CLI. Folder-scoped, re-read every tool call,
                           so changes reach a running agent.
@@ -55,7 +57,10 @@ poll happens once a minute rather than once per tool call.
 
 ```
 <root>/policy.json            folder rules, shared by every account; re-read
-                              on every hook invocation
+                              on every hook invocation. `global.reserve` is
+                              the global reserve (missing means 4, 0 is off);
+                              `global.enabled` is the legacy shared switch,
+                              false turning every account off
 <root>/accounts.json          which config dirs `install` has been run against
 <root>/claude_settings_marker.json
                               the subagentPromptCacheTtl `install` wrote, keyed
@@ -67,7 +72,10 @@ poll happens once a minute rather than once per tool call.
 <data>/daemon.pid             pidfile
 <data>/override.json          windows `override-off` / `override-on` force off
                               or on in every paced folder, and since when;
-                              read by the hook only for a paced folder
+                              and `global` (on/off/reserve-only), this
+                              account's own switch, with `global_since`. Read
+                              by the hook for a paced folder, and in every
+                              folder while the global reserve is on
 <config>/settings.json        optional --settings fragment; `install` registers
                               the hook in ~/.claude/settings.json
                               (CLAUDE_CONFIG_DIR)
