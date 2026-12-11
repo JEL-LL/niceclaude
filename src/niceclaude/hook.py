@@ -486,11 +486,17 @@ def decide(policy, state, cwd, now, degraded=False, event=None,
     if gstate == "off":
         return {"paced": False}
     entry = rule_entry(policy, cwd) if gstate == "on" else None
-    entries, seen = reserve_entries(policy, state, now, caller_model)
+    entries, seen = reserve_entries(policy, state, now, caller_model,
+                                    unpaced=entry is None)
     reserve = reserve_of(policy)
     if entry is None:
-        if reserve and not seen:
-            entries = [NO_READING]
+        # No pacing here, so no blind hold either: with no reading of this
+        # account, or only one whose window has rolled since (and the
+        # refresh `run` tries first having failed), the call goes through.
+        # Only a reading at the line of a window not yet past its reset
+        # holds an unpaced folder.
+        # The user, 2026-12-11: "If a folder is not paced, blind should not
+        # hold. However blind in a paced folder should still hold."
         if not entries:
             return {"paced": False}
         defaults = policy.get("defaults")
@@ -500,7 +506,9 @@ def decide(policy, state, cwd, now, degraded=False, event=None,
                                     DEFAULT_CHUNK))
         # No rule, so no max_delay or band_delay: the reserve is hard and
         # max_delay would not cut it anyway. blind_delay comes from
-        # `defaults`, and bounds a hold that cannot see (R2, R5).
+        # `defaults` and bounds the one blind hold left here: a reading at
+        # the line with no reset clause (no reading, or a rolled one, never
+        # reaches this point holding -- R2/R5 as amended 2026-12-11).
         return with_reserve(
             {"paced": False, "braked": False, "hold": None, "chunk": chunk,
              "max_delay": None, "band_delay": None,
@@ -519,12 +527,33 @@ def decide(policy, state, cwd, now, degraded=False, event=None,
 
 # The reserve's entry for a snapshot with no usable window in it at all --
 # missing, another account's, or empty: there is nothing to judge, so the
-# reserve holds blind and blind_delay lets the call through (R5).
+# reserve holds blind and blind_delay lets the call through. Used only on
+# decide's paced path, where a rule is in force; a folder with none (no
+# rule, an `off` rule, `global reserve-only`) and no reading is let through
+# at once (R5, as amended 2026-12-11).
 NO_READING = ("reserve: no reading of this account's usage", None, False,
               False)
 
 
-def reserve_entries(policy, state, now, caller_model):
+def reserve_rolled(row, now, taken):
+    """Has reserve_scan row `row`'s window passed its printed reset since the
+    reading? `taken` is when the snapshot was sampled (its ts_epoch), or
+    None when it has no usable timestamp, which counts as before the reset.
+
+    Void (bucket_pace's `expired`), or a printed reset that lies after
+    `taken` and at or before `now`, as reserve_reset_due asks it: either
+    way the pct describes a window that is over. A reading sampled at or
+    after its own printed reset, inside the RESET_JITTER slack, has not
+    rolled since it was taken -- the window may still be live (_shared's
+    RESET_JITTER) -- so it is still a reading at the line."""
+    if row["expired"]:
+        return True
+    resets = row["resets"]
+    return (resets is not None and resets <= now
+            and (taken is None or taken < resets))
+
+
+def reserve_entries(policy, state, now, caller_model, unpaced=False):
     """(entries, seen): the windows at the reserve that bind this caller.
 
     Each entry is (reason, wake, real, void). `wake` is the window's reset
@@ -538,13 +567,22 @@ def reserve_entries(policy, state, now, caller_model):
     A per-model bucket binds only a caller of its own model, whatever the
     folder's rule declares (R3), and an unknown caller is bound by none of
     them -- the `--model detect` answer to an unknown model (D1).
+
+    `unpaced` is for a folder with no rule in force. There a reading whose
+    window has rolled (reserve_rolled) is not seeing, so it yields no entry
+    and holds nothing, like no reading at all; it is still refreshed first
+    (reserve_refresh_due, or `run`'s look before it lets a reserve hold
+    go). A paced folder keeps it, as above.
     """
     reserve = reserve_of(policy)
     rows = reserve_scan(state.get("buckets"), now, reserve)
+    taken = finite(state.get("ts_epoch"))
     line = 100 - reserve
     out = []
     for r in rows:
         if not r["at"] or not reserve_applies(r, caller_model):
+            continue
+        if unpaced and reserve_rolled(r, now, taken):
             continue
         head = f"reserve {r['key']} {r['pct']:g}% >= {line:g}"
         if r["wake"] is not None:
@@ -1114,10 +1152,23 @@ def reserve_refresh_due(state, age, now, reserve, first):
     folder no pacing applies to? R5, and kept apart from the paced rule.
 
     Always, when there is no reading of this account: a missing or
-    unparseable snapshot, another account's (load_state hands back {}), one
-    with no timestamp, or one with no usable window. That is no information,
-    so it is refreshed; a failed refresh leaves a blind hold that
-    blind_delay ends (decide's NO_READING).
+    unparseable snapshot, another account's (load_state hands back {}), or
+    one with no usable window. That is no information, so it is refreshed.
+    If the refresh fails, what follows is decide's: where no rule is in
+    force (no rule, an `off` rule, `global reserve-only`) the call goes
+    through unheld, and so it does for a reading at the line whose window
+    has rolled since; where a rule matched but its override emptied the
+    window set, the reserve holds blind on NO_READING until blind_delay.
+
+    A snapshot with no timestamp is refreshed the same way, but if that
+    fails its windows are still judged: one at the line with its reset
+    ahead, or with no reset clause, holds; one whose printed reset has
+    passed is let through where no rule is in force (reserve_rolled, where
+    no timestamp counts as before the reset).
+
+    `run` adds one more look of its own: where no rule is in force, a pass
+    that finds a reserve hold no longer holding refreshes before letting
+    it go, so a reading that merely aged out is re-checked first.
 
     Otherwise only a reading near the line justifies the ~2s: one older than
     MAX_STALE whose last reading of some window sits in
@@ -1308,7 +1359,20 @@ def run(cwd, event=None, payload=None):
                                reserve_scan(state.get("buckets"), now,
                                             reserve), age, now)))
         else:
-            due_refresh = reserve_refresh_due(state, age, now, reserve, first)
+            # Where no rule is in force (decide's `entry is None`), a reserve
+            # hold that stops holding gets one more look before it lets go:
+            # a reading at the line taken at or after its printed reset
+            # holds blind until it ages past RESET_JITTER, and then neither
+            # rule above asks for a refresh (the reset is not after the
+            # reading, and the expiry is not a first pass). The release
+            # below then judges the refreshed snapshot, and holds again if
+            # it is still at the line. Not where a rule matched but its
+            # override emptied the set: that keeps its own rule, and the
+            # next_try backoff and `spent` still gate this one.
+            due_refresh = (reserve_refresh_due(state, age, now, reserve,
+                                               first)
+                           or (held_by_reserve and not d.get("braked")
+                               and (entry is None or switch != "on")))
         # No refresh once the blind allowance is spent. The last nap lands
         # exactly on the blind deadline, and a refresh started now is
         # synchronous and can take up to its own 180s timeout before the
@@ -1374,9 +1438,19 @@ def run(cwd, event=None, payload=None):
         if not d.get("braked"):
             if held_by_reserve:
                 # The last pass held on the reserve and nothing holds now:
-                # the reserve was set to 0, or its window cleared.
-                return brake_start, ("reserve-off" if not reserve
-                                     else "reserve-cleared")
+                # the reserve was set to 0, its window cleared, or (where no
+                # rule is in force) the reading is gone or has rolled, which
+                # is not a clear window but no longer seeing one.
+                if not reserve:
+                    return brake_start, "reserve-off"
+                rows = [r for r in reserve_scan(state.get("buckets"), now,
+                                                reserve)
+                        if reserve_applies(r, caller)]
+                taken = finite(state.get("ts_epoch"))
+                if not rows or any(r["at"] and reserve_rolled(r, now, taken)
+                                   for r in rows):
+                    return brake_start, "reserve-no-reading"
+                return brake_start, "reserve-cleared"
             if not pacing or not d.get("paced"):
                 # Kill switch, policy change or an override that emptied the
                 # set, possibly mid-brake. Tested on `pacing`, not only on

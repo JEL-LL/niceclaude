@@ -68,7 +68,10 @@ agent within one chunk.
   `expired-window-plan.md` doctrine) and a refresh is due. If no refresh can
   be had, the hold is blind and `blind_delay` (from `defaults` in an unpaced
   folder) bounds it, as for any other blind hold. The same applies to a
-  missing or foreign snapshot whose refresh fails: see R5.
+  missing or foreign snapshot whose refresh fails: see R5. *(2026-12-11: in a
+  folder with no pacing in force, neither a missing or foreign snapshot nor
+  a reading whose window has reset since holds at all once the refresh
+  fails; see the note under R5.)*
 
 ### R3. Every window, regardless of the folder's rule
 
@@ -167,6 +170,27 @@ The rule, in an unpaced folder (and under `reserve-only`):
   unless its window has reset since (then it is void and refreshed, R2).
 - Refresh backoff and the once-per-invocation limits already in `run` apply.
 
+> **Superseded in part, 2026-12-11.** The blind hold in the first bullet is
+> gone for folders with no pacing in force (no rule, an `off` rule, `global
+> reserve-only`). The refresh rule is unchanged: no reading of this account
+> is still refreshed. But if that refresh fails, the call goes through at
+> once, with no hold and no `NO_READING` entry. A reading at or over
+> `100 - reserve` still holds there, a stale one included, unless its window
+> has passed its printed reset since the snapshot was taken: that one is not
+> seeing either, so after R2's refresh fails it holds nothing
+> (`reserve_rolled`). One sampled at or after its own printed reset, inside
+> the `RESET_JITTER` slack, may describe a live window, and still holds.
+> A reserve hold there whose reading goes away or rolls mid-hold, with the
+> refresh failing, releases as `reserve-no-reading`, not `reserve-cleared`.
+> In a paced folder
+> blind still holds and `blind_delay` still ends it. The user: "If a folder
+> is not paced, blind should not hold. However blind in a paced folder
+> should still hold. The global reserve should work regardless: if you can
+> see and you are over the global reserve you need to hold." Why: an unpaced
+> folder is promised to be a no-op, and with no snapshot every tool call
+> there waited out `blind_delay`. `tests/smoke_installed.py` caught it (the
+> "hook allows an unpaced folder" check timed out).
+
 Paced folders keep their existing freshness logic; the reserve check uses the
 same snapshot the pacing decision used.
 
@@ -223,7 +247,7 @@ and record both numbers. Skip the snapshot read entirely when the reserve is
   `global off` disables, `reserve-only` keeps the reserve and drops pacing;
   release when the reserve is set to 0 mid-hold; unpaced refresh only when
   stale **and** within 20 points; missing/foreign snapshot forces a refresh,
-  and a failed refresh holds for `blind_delay` then lets the call through; hot path does no snapshot read when reserve is 0 or global is off;
+  and a failed refresh holds for `blind_delay` then lets the call through (superseded 2026-12-11: an unpaced folder now lets it through at once, see R5); hot path does no snapshot read when reserve is 0 or global is off;
   `status` in an unpaced folder shows the reserve.
 - Docs: `README.md` (a section of its own, plus the free-reset workflow
   showing `reserve 0` alongside `override-off`), `CHANGELOG.md` (flag the

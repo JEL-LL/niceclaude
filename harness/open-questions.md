@@ -903,3 +903,25 @@ fail-open, which is why it was not folded into 24.
 Fix shape: `_shared.finite` for those reads, and the guarded
 `fromtimestamp` wherever a wake is rendered as a date.
 
+## 26. Sighting: an unpaced call with no reading of this account pays a refresh every time — OPEN
+
+Found 2026-12-11 while removing the unpaced blind hold (design decision 26,
+amended that day). With the reserve on and no snapshot of this account
+(none, another account's, or one with no usable window), `run` in a folder
+no rule paces asks `reserve_refresh_due`, which says yes, and runs one
+synchronous `refresh_snapshot` before letting the call through. When that
+refresh fails, the next tool call still finds no reading and refreshes
+again: `REFRESH_BACKOFF` and `next_try` live inside one
+invocation of `run`, and each tool call is a new one. Five consecutive
+`hook.run` calls in an unpaced folder with no `state.json` and a failing
+refresh made five refreshes. In the installed smoke test such a call took
+1.4s to 2.1s, against the README's "an unpaced tool call still costs about
+20ms" and close to `tests/smoke_installed.py`'s 2000ms "hot path is not
+pathologically slow" limit, which it crossed once.
+
+R5 asks for the refresh ("If the only information you have is from another
+account, you will need to refresh"), so this is not a fix to fold in
+silently. Possible shapes: a backoff that persists across invocations (a
+timestamp of the last failed refresh on disk), or the README sentence
+qualified for the no-snapshot case.
+

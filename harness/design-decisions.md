@@ -1328,6 +1328,45 @@ is refreshed on the first pass, and later only once the file is stale, so a
 hold does not re-run a subprocess every chunk. Paced folders otherwise keep
 their own rule, and the reserve reads the same snapshot.
 
+*Amended 2026-12-11: no blind hold where nothing paces.* The `NO_READING`
+hold above is gone from folders with no pacing in force (no rule, an `off`
+rule, `global reserve-only`). The refresh is unchanged, but when it fails
+the call goes through at once: `decide` returns `{"paced": False}`, logs no
+brake, and sleeps for nothing. A reading at or over `100 - reserve` still
+holds there as before, a stale one included, and so does a fresh one with
+no reset clause, or one sampled at or after its own printed reset inside
+the `RESET_JITTER` slack, whose window may still be live (both blind, so
+`blind_delay` bounds them). A reading at the line whose window has passed
+its printed reset since the snapshot was taken -- void, or a reset between
+the snapshot's `ts_epoch` and now (`hook.reserve_rolled`, the same test as
+`hook.reserve_reset_due`; no timestamp counts as before the reset) -- is not
+seeing, so there it counts as no reading: refreshed first, then let
+through. (A hold on a reading taken after its reset ages out at reset plus
+`RESET_JITTER` with no reset after the reading to trigger a refresh, so
+`run` refreshes there itself before it lets any unpaced reserve hold go.)
+A hold that loses
+its reading that way, or to a deleted or foreign snapshot, releases as
+`reserve-no-reading` rather than `reserve-cleared`, which keeps meaning the
+window was seen to clear. A paced folder is unchanged: it keeps the blind
+hold on a rolled reading, and on no reading `NO_READING`
+where pacing has not already braked (an override that emptied the set). The
+user: "If a folder is not paced, blind should not hold. However blind in a
+paced folder should still hold. The global reserve should work regardless:
+if you can see and you are over the global reserve you need to hold." With
+no snapshot on a machine, the old rule made every tool call in every unpaced
+folder wait out `blind_delay`, against the promise that an unpaced folder is
+a no-op; `tests/smoke_installed.py` caught it. Tests:
+`test_missing_or_foreign_refreshes_then_lets_an_unpaced_call_through`,
+`test_an_unpaced_verdict_with_no_reading_does_not_hold`,
+`test_a_paced_folder_with_no_reading_still_holds_blind`,
+`test_void_and_unusable_buckets_are_not_readings`,
+`test_an_unpaced_reading_at_the_line_with_no_reset_still_holds`,
+`test_an_unpaced_reading_taken_after_its_reset_still_holds`,
+`test_run_holds_an_unpaced_reading_taken_after_its_reset`,
+`test_an_aged_out_unpaced_hold_looks_again_before_letting_go`,
+`test_an_unpaced_reserve_hold_that_loses_its_reading_says_so` in
+`tests/test_reserve.py`.
+
 Two readings of R5 that the plan left open:
 
 - *Every per-model bucket counts toward that refresh, whoever the caller.*
@@ -1341,7 +1380,9 @@ Two readings of R5 that the plan left open:
   to prevent. A stale reading already at the line still holds.
 
 **Release labels.** A reserve hold's release reads `reserve-off` when the
-reserve was set to 0 and `reserve-cleared` when its window cleared; the
+reserve was set to 0 and `reserve-cleared` when its window cleared
+(and, since 2026-12-11, `reserve-no-reading` when its reading went away,
+per the amendment above); the
 kill switch keeps `unpaced`, and an override that emptied the set keeps
 `override`. A reserve brake's reason starts `reserve`, e.g.
 `reserve week:all models 97% >= 96`, so `grep ' brake '` still counts it and

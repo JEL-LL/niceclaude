@@ -27,15 +27,26 @@ refactors and internal cleanups do not need a line at all.
   `--enforce`, `override-off` and `max_delay` do not narrow it or cut it
   short, so the free-reset burn is now `override-off week,model` **and**
   `reserve 0`. A reserve hold is logged as a `brake` whose reason starts
-  `reserve`; its release reads `reserve-off` or `reserve-cleared`.
+  `reserve`; its release reads `reserve-off`, `reserve-cleared`, or
+  `reserve-no-reading` (the reading it held on went away or its window
+  rolled, and the refresh failed).
 - **An unpaced folder now reads the snapshot** while the reserve is on, and
   this account's `override.json`. It refreshes only when there is no reading
   of this account (none, or another account's), or when the snapshot is older
   than 180s and some window is within 20 points of the line, or when a window
   held at the line passes its reset (which ends that hold). With no reading
-  and the refresh failing, the call is held for `blind_delay` (4 minutes by
-  default), then let through. With the reserve at 0, an unpaced folder reads
-  `policy.json` alone, as before.
+  and the refresh failing, the call goes straight through: an unpaced folder
+  holds only on a reading at or over `100 - reserve` whose window has not
+  passed its reset since; one whose window has counts as no reading. With the
+  reserve at 0, an unpaced folder reads `policy.json` alone, as before.
+- **Fixed (2026-12-11): an unpaced folder with no snapshot no longer holds.**
+  An earlier build of this release held every tool call in every unpaced
+  folder for `blind_delay` (4 minutes by default) whenever there was no
+  reading of this account and the refresh failed. Unpaced folders no
+  longer hold in that case (each call still attempts one refresh first, as
+  R5 requires; see sighting 26 in `harness/open-questions.md`), nor when the
+  only reading at the line is of a window that has reset since it was
+  taken; a paced folder still holds blind as before.
 - **`niceclaude global` is per account, with a third state.** `global off`
   and the new `global reserve-only` (pacing suspended, the reserve kept) are
   stored in this account's `override.json`, so they no longer suspend other
@@ -45,7 +56,8 @@ refactors and internal cleanups do not need a line at all.
   that turns other accounts back on.
 - `status` and `list` show the global state (and which level set it) and the
   reserve. In an unpaced folder `status` lists the windows the reserve
-  watches; a window at the line reads `RESERVE` with how long it holds.
+  watches; a window at the line reads `RESERVE` with how long it holds, and
+  one at the line whose reset has passed since the reading reads `clear`.
 
 ### Upgrading: stop every daemon first
 

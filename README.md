@@ -369,13 +369,16 @@ never refreshes it: only when there is none (or it is another account's),
 or when it is older than 180s and some window's last reading is within 20
 points of the line (76% at the default), or when a window held at the line
 passes its reset, so the hold ends with a look at the new window. With no
-reading at all and the
-refresh failing, the call is held for `blind_delay` (4 minutes by default,
-from `defaults`) and then let through.
+reading at all and the refresh failing, the call goes straight through:
+where nothing paces, the reserve holds only on a reading it can see. A
+reading at the line whose window has passed its reset since counts as no
+reading there, since it says nothing about the window now running. (In a
+paced folder the same blind cases are held for `blind_delay`, as below.)
 
 `status` shows the reserve in its header. In an unpaced folder it lists the
 windows the reserve watches, and a window at the line reads `RESERVE` with
-how long it holds:
+how long it holds. One at the line whose reset has passed since the reading
+reads `clear` there instead, since the hook does not hold on it:
 
 ```
 no pacing here, so only the reserve can hold; it watches:
@@ -385,7 +388,9 @@ no pacing here, so only the reserve can hold; it watches:
 
 A reserve hold is logged as a `brake` whose reason starts `reserve`, e.g.
 `reserve week:all models 97% >= 96`, and its `release` reads `reserve-off`
-(set to 0) or `reserve-cleared` (the window reset).
+(set to 0), `reserve-cleared` (the window reset), or `reserve-no-reading`
+(the reading it held on is gone, or its window rolled, and the refresh
+failed: nothing is seen to be at the line any more).
 
 The free-reset workflow therefore lifts both lines, and puts both back:
 

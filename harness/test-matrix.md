@@ -84,7 +84,7 @@ printf '{"cwd":"/tmp/tp","hook_event_name":"PreToolUse"}' | timeout 3 niceclaude
 | 26 | as 25, run under `timeout 60` in the background; then `niceclaude reserve 0` | `/tmp/tpXTRA` | **allow within one chunk** (15s) of the command; `hook.log` ends `release ... (reserve-off)` |
 | 27 | session **50%**, week 5%; `niceclaude global reserve-only` | `/tmp/tp` | **allow** — pacing suspended; `status /tmp/tp` reads `global: reserve-only for this account` |
 | 28 | as 27, but week **97%** | `/tmp/tp` | **brake** (exit 124) — `reserve-only` keeps the reserve |
-| 29 | no `state.json`; `"defaults": {"blind_delay": 5}` hand-set in `policy.json`; `NICECLAUDE_BIN=/bin/false`, `timeout 15` | `/tmp/tpXTRA` | **allow after ~5s** — no reading of this account, the refresh fails, so the reserve holds blind; `hook.log` reads `reserve: no reading of this account's usage` then `(blind-release)` |
+| 29 | no `state.json`; `"defaults": {"blind_delay": 5}` hand-set in `policy.json`; `NICECLAUDE_BIN=/bin/false`, `timeout 15` | `/tmp/tpXTRA` | **allow**, without waiting out the 5s `blind_delay` — no reading of this account and the refresh fails, but an unpaced folder does not hold blind (2026-12-11; until then this case held ~5s); `hook.log` has no `brake` line and no `reserve: no reading of this account's usage`. A paced folder in the same state still holds blind |
 
 Cases 20 and 21 are the only ones here whose fixture has a deadline: the
 session is over its line for 22s after you write it, and then its own brake
@@ -179,8 +179,9 @@ default and the clamp, holding at exactly `100 - reserve` and not one below,
 unpaced and paced folders, a window `--enforce` omits, `override-off` not
 exempting, per-model buckets under every rule model setting, void and
 unusable buckets, the three global states at both levels, release when set
-to 0 mid-hold, R5's refresh rule, the blind hold on a missing or foreign
-snapshot, lazy detection, no snapshot read with the reserve at 0 or global
+to 0 mid-hold, R5's refresh rule, a missing or foreign snapshot (or a
+reading whose window has rolled) let through unheld in an unpaced folder and
+held blind in a paced one, the `reserve-no-reading` release, lazy detection, no snapshot read with the reserve at 0 or global
 off, and the CLI and `status` surfaces.
 
 Latency should be **~20ms** for every allow case except 13, 14, 17–21 and 29.

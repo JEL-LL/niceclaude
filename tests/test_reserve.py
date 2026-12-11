@@ -147,15 +147,111 @@ def test_a_per_model_bucket_holds_only_a_matching_caller(rule):
         assert not d.get("reserve")
 
 
-def test_void_and_unusable_buckets_are_not_readings():
+@pytest.mark.parametrize("ago", [3600, 100])    # void; inside the slack
+def test_void_and_unusable_buckets_are_not_readings(ago):
+    now = time.time()
+    st = snapshot(now, week=97, age=ago + 60)   # sampled before the reset
+    st["buckets"]["week:all models"]["resets_epoch"] = now - ago   # rolled
+    st["buckets"]["session"]["pct"] = None                        # unusable
+    # Unpaced: a rolled window is not seeing, so nothing holds (2026-12-11).
+    for degraded in (False, True):
+        assert hook.decide(policy(), st, FREE, now,
+                           degraded=degraded) == {"paced": False}
+    # Paced: unchanged. At the line and rolled: blind (R2), never a hold
+    # until a reset now passed.
+    st["buckets"]["session"]["pct"] = 1      # pacing itself holds nothing
+    d = hook.decide(policy(rule={"paced": True, "enforce": "session"}), st,
+                    WORK, now)
+    assert d["paced"] and d["braked"] and d["blind"] and d["reserve"]
+    assert d["wake_at"] == now + 1
+    assert d["expired"] is (ago == 3600)
+
+
+def test_an_unpaced_reading_taken_after_its_reset_still_holds():
+    """Sampled at or after its own printed reset, inside the RESET_JITTER
+    slack: the window has not rolled since the reading and may still be
+    live, so it is a reading at the line with no reset ahead -- a blind
+    hold, which blind_delay bounds. With no timestamp it cannot be placed
+    after the reset, and counts as rolled."""
+    now = time.time()
+    st = snapshot(now, week=99)                 # taken now
+    st["buckets"]["week:all models"]["resets_epoch"] = now - 30
+    d = hook.decide(policy(), st, FREE, now)
+    assert d["braked"] and d["reserve"] and d["blind"] and not d["paced"]
+    assert d["reason"].endswith("no reset ahead to wait for")
+    del st["ts_epoch"]
+    assert hook.decide(policy(), st, FREE, now,
+                       degraded=True) == {"paced": False}
+
+
+def test_run_holds_an_unpaced_reading_taken_after_its_reset(hk,
+                                                             monkeypatch):
+    now = time.time()
+    write(hk / "policy.json", policy(blind_delay=30))
+    st = snapshot(now, week=99)
+    st["buckets"]["week:all models"]["resets_epoch"] = now - 30
+    write(hk / "state.json", st)
+    calls = refreshes(monkeypatch)
+    clock = fake_clock(monkeypatch)
+    start = clock["t"]
+    brake_start, why = hook.run(FREE)
+    assert brake_start is not None and why == "blind-release"
+    assert clock["t"] - start == pytest.approx(30)
+    assert calls == []          # a fresh reading taken after its reset
+
+
+@pytest.mark.parametrize("after", ["fails", "still-at-line", "under"])
+def test_an_aged_out_unpaced_hold_looks_again_before_letting_go(
+        hk, monkeypatch, after):
+    """A reading taken after its printed reset holds blind until it ages
+    past RESET_JITTER; then, at the DEFAULT blind_delay, the hook refreshes
+    once before it lets go, and judges what that refresh brings."""
+    clock = fake_clock(monkeypatch)
+    t0 = clock["t"]
+    st = snapshot(t0, session=99, age=10)          # taken at t0 - 10
+    st["buckets"]["session"]["resets_epoch"] = t0 - 30
+    write(hk / "policy.json", policy())
+    write(hk / "state.json", st)
+    calls = []
+
+    def refresh():
+        calls.append(clock["t"] - t0)
+        if after == "fails":
+            return False
+        pct = 99 if after == "still-at-line" else 10
+        write(hk / "state.json", snapshot(clock["t"], session=pct))
+        return True
+    monkeypatch.setattr(hook, "refresh_snapshot", refresh)
+    if after == "still-at-line":
+        real_sleep = hook.time.sleep
+
+        def sleep(s):
+            if calls and clock["t"] - t0 > calls[0] + 5:
+                write(hk / "policy.json", policy(reserve=0))
+            real_sleep(s)
+        monkeypatch.setattr(hook.time, "sleep", sleep)
+    brake_start, why = hook.run(FREE)
+    assert brake_start is not None
+    # Held blind until past reset + RESET_JITTER, then exactly one look.
+    assert len(calls) == 1 and calls[0] > 90
+    if after == "fails":
+        assert why == "reserve-no-reading"
+        assert clock["t"] - t0 == pytest.approx(calls[0])
+    elif after == "still-at-line":
+        assert why == "reserve-off"               # it held on past the look
+        assert clock["t"] - t0 > calls[0] + 5
+    else:
+        assert why == "reserve-cleared"
+
+
+def test_an_unpaced_reading_at_the_line_with_no_reset_still_holds():
+    """A fresh reading with no reset clause IS seeing: it holds, blind,
+    and blind_delay bounds it."""
     now = time.time()
     st = snapshot(now, week=97)
-    st["buckets"]["week:all models"]["resets_epoch"] = now - 3600   # rolled
-    st["buckets"]["session"]["pct"] = None                         # unusable
+    st["buckets"]["week:all models"]["resets_epoch"] = None
     d = hook.decide(policy(), st, FREE, now)
-    # Void at the line: blind (R2), never a hold until a reset now passed.
-    assert d["braked"] and d["blind"] and d["expired"]
-    assert d["wake_at"] == now + 1
+    assert d["braked"] and d["reserve"] and d["blind"] and not d["paced"]
 
 
 def test_a_reading_with_no_reset_clause_holds_blind():
@@ -313,8 +409,24 @@ def test_a_per_model_bucket_near_the_line_counts_without_detection(
     assert hook.reserve_refresh_due(st, 600, now, 4, True)
 
 
-@pytest.mark.parametrize("state", [None, {"config_key": "/other/account"}])
-def test_missing_or_foreign_refreshes_then_holds_blind_then_releases(
+def fake_clock(monkeypatch):
+    clock = {"t": time.time()}
+    monkeypatch.setattr(hook.time, "time", lambda: clock["t"])
+    monkeypatch.setattr(hook.time, "sleep",
+                        lambda s: clock.__setitem__("t", clock["t"] + s))
+    return clock
+
+
+# The user, 2026-12-11: "If a folder is not paced, blind should not hold.
+# However blind in a paced folder should still hold. The global reserve should
+# work regardless: if you can see and you are over the global reserve you need
+# to hold."
+@pytest.mark.parametrize("state", [
+    None,                                    # missing
+    {"config_key": "/other/account"},        # another account's
+    {"buckets": {}},                         # empty
+])
+def test_missing_or_foreign_refreshes_then_lets_an_unpaced_call_through(
         hk, monkeypatch, state):
     write(hk / "policy.json", policy(blind_delay=30))
     if state is not None:
@@ -322,12 +434,105 @@ def test_missing_or_foreign_refreshes_then_holds_blind_then_releases(
         st.update(state)
         write(hk / "state.json", st)
     calls = refreshes(monkeypatch)
-    clock = {"t": time.time()}
+    clock = fake_clock(monkeypatch)
     start = clock["t"]
-    monkeypatch.setattr(hook.time, "time", lambda: clock["t"])
-    monkeypatch.setattr(hook.time, "sleep",
-                        lambda s: clock.__setitem__("t", clock["t"] + s))
+    assert hook.run(FREE) == (None, "unpaced")
+    assert calls                             # R5: no reading is refreshed
+    assert clock["t"] == start               # and nothing was slept
+    log = hk / "hook.log"                    # a foreign one is logged once
+    log = log.read_text(encoding="utf-8") if log.exists() else ""
+    assert " brake " not in log and hook.NO_READING[0] not in log
+
+
+@pytest.mark.parametrize("cwd,acct,paced", [
+    (FREE, None, True),                      # no rule
+    (WORK, None, False),                     # an `off` rule
+    (FREE, {"global": "reserve-only"}, True),
+    (WORK, {"global": "reserve-only"}, True),  # a rule, suspended
+])
+def test_an_unpaced_verdict_with_no_reading_does_not_hold(cwd, acct, paced):
+    now = time.time()
+    pol = policy(rule={"paced": paced})
+    for st in ({}, {"ts_epoch": int(now), "buckets": {}}):
+        assert hook.decide(pol, st, cwd, now, degraded=True,
+                           override=acct) == {"paced": False}
+
+
+def test_an_unpaced_folder_that_can_see_still_holds_over_the_reserve():
+    now = time.time()
+    line = 100 - DEFAULT_RESERVE
+    over = hook.decide(policy(), snapshot(now, week=line + 1), FREE, now)
+    assert over["braked"] and over["reserve"] and not over["blind"]
+    under = hook.decide(policy(), snapshot(now, week=line - 1), FREE, now)
+    assert under == {"paced": False}
+    # Stale but at the line: stale data may justify braking (R5).
+    stale = hook.decide(policy(), snapshot(now, week=line, age=600), FREE,
+                        now, degraded=True)
+    assert stale["braked"] and stale["reserve"]
+
+
+@pytest.mark.parametrize("pct,held", [(100 - DEFAULT_RESERVE + 1, True),
+                                      (100 - DEFAULT_RESERVE - 1, False)])
+def test_run_in_an_unpaced_folder_holds_only_over_the_reserve(
+        hk, monkeypatch, pct, held):
+    write(hk / "policy.json", policy())
+    write(hk / "state.json", snapshot(time.time(), week=pct))
+    calls = refreshes(monkeypatch)
+
+    def sleep(seconds):
+        write(hk / "policy.json", policy(reserve=0))   # released mid-hold
+    monkeypatch.setattr(hook.time, "sleep", sleep)
     brake_start, why = hook.run(FREE)
+    assert (brake_start is not None) is held and calls == []
+    assert why == ("reserve-off" if held else "unpaced")
+
+
+@pytest.mark.parametrize("change", ["delete", "foreign", "roll"])
+def test_an_unpaced_reserve_hold_that_loses_its_reading_says_so(
+        hk, monkeypatch, change):
+    """Held on a real reading, then the reading goes (or its window rolls)
+    with the refresh failing: released, but not as `reserve-cleared`, which
+    means the window was seen to clear."""
+    now = time.time()
+    write(hk / "policy.json", policy())
+    write(hk / "state.json", snapshot(now, week=99))
+    calls = refreshes(monkeypatch)
+
+    def sleep(seconds):
+        if change == "delete":
+            (hk / "state.json").unlink()
+        elif change == "foreign":
+            st = snapshot(now, week=99)
+            st["config_key"] = "/other/account"
+            write(hk / "state.json", st)
+        else:
+            st = snapshot(now, week=99, age=60)   # sampled before the reset
+            st["buckets"]["week:all models"]["resets_epoch"] = time.time() - 1
+            write(hk / "state.json", st)
+    monkeypatch.setattr(hook.time, "sleep", sleep)
+    brake_start, why = hook.run(FREE)
+    assert brake_start is not None and why == "reserve-no-reading"
+    assert calls                             # R5/R2 looked first
+
+
+@pytest.mark.parametrize("acct", [None, {"off": ["session", "week"],
+                                          "on": []}])
+def test_a_paced_folder_with_no_reading_still_holds_blind(
+        hk, monkeypatch, acct):
+    """Pacing that brakes blind on its own, and pacing an override emptied
+    (where the reserve's NO_READING is what holds): blind_delay ends both."""
+    rule = {"paced": True, "enforce": "session,week"}
+    write(hk / "policy.json", policy(rule=rule, blind_delay=30))
+    if acct is not None:
+        write(hook.OVERRIDE_PATH, acct)
+        d = hook.decide(policy(rule=rule), {}, WORK, time.time(),
+                        degraded=True, override=acct)
+        assert d["braked"] and d["blind"] and d["reserve"]
+        assert d["reason"] == hook.NO_READING[0]
+    calls = refreshes(monkeypatch)
+    clock = fake_clock(monkeypatch)
+    start = clock["t"]
+    brake_start, why = hook.run(WORK)
     assert calls and why == "blind-release"
     assert clock["t"] - start == pytest.approx(30)
 
@@ -415,6 +620,91 @@ def test_status_in_an_unpaced_folder_shows_the_reserve(clitmp, capsys,
     assert "| RESERVE  | holds Fable calls until reset, 13h54m" in out
     assert "right now:      HELD by the reserve -- reserve week:all models " \
            "97% >= 96" in out
+
+
+def test_status_in_an_unpaced_folder_with_no_snapshot_says_it_runs(
+        clitmp, capsys):
+    write(clitmp / "policy.json", policy())
+    assert cli.cmd_status(str(clitmp)) == 0
+    out = capsys.readouterr().out
+    assert "no usable snapshot yet. The hook refreshes on the next tool " \
+           "call; if that fails it\n  lets the call through: with no rule " \
+           "here it does not hold blind." in out
+    assert "blind_delay" not in out
+
+
+@pytest.mark.parametrize("key,ago", [
+    ("session", 600),                # void: past the RESET_JITTER slack
+    ("week:all models", 60),         # inside the slack
+])
+def test_status_in_an_unpaced_folder_reads_a_rolled_row_as_clear(
+        clitmp, capsys, monkeypatch, key, ago):
+    now = time.time()
+    monkeypatch.setattr(cli.time, "time", lambda: now)
+    write(clitmp / "policy.json", policy())
+    st = snapshot(now, session=10, week=10, age=ago + 60)
+    st["buckets"][key]["pct"] = 98
+    st["buckets"][key]["resets_epoch"] = now - ago
+    write(clitmp / "state.json", st)
+    assert cli.cmd_status(str(clitmp)) == 0
+    out = capsys.readouterr().out
+    assert f"{key:22}  98% used | clear    | window reset since this " \
+           "reading; no rule here, so it does not hold" in out
+    assert "RESERVE" not in out.split("it watches:")[1]
+    assert "right now:      running -- the windows this caller answers to " \
+           "at 96% or over\n                have reset since their reading, " \
+           "and with no rule here the hook does not hold on them" in out
+    assert "no window this caller answers to" not in out
+
+
+@pytest.mark.parametrize("ago", [600, 60])    # void; inside the slack
+@pytest.mark.parametrize("paced,acct,why", [
+    (False, None, "with pacing off here"),
+    (True, {"global": "reserve-only"},
+     "with pacing suspended by global reserve-only"),
+])
+def test_status_under_a_rule_not_in_force_reads_a_rolled_row_as_running(
+        clitmp, capsys, monkeypatch, ago, paced, acct, why):
+    now = time.time()
+    monkeypatch.setattr(cli.time, "time", lambda: now)
+    pol = policy()
+    pol["paths"][norm_path(str(clitmp))] = {"paced": paced}
+    write(clitmp / "policy.json", pol)
+    if acct is not None:
+        write(cli.OVERRIDE_PATH, acct)
+    st = snapshot(now, session=10, week=98, fable=98, age=ago + 60)
+    for key in ("week:all models", "week:Fable"):
+        st["buckets"][key]["resets_epoch"] = now - ago
+    write(clitmp / "state.json", st)
+    assert hook.decide(pol, st, norm_path(str(clitmp)), now,
+                       override=acct) == {"paced": False}
+    assert cli.cmd_status(str(clitmp)) == 0
+    out = capsys.readouterr().out
+    assert "right now:      running -- the windows this caller answers to " \
+           f"at 96% or over\n                have reset since their reading, " \
+           f"and {why} the hook does not hold on them" in out
+    assert "nothing is at" not in out
+    assert "a per-model RESERVE row" not in out
+
+
+def test_status_rolled_verdict_is_limited_to_this_caller(clitmp, capsys,
+                                                          monkeypatch):
+    """A rolled shared window beside a live per-model one at the line: the
+    verdict speaks only for this caller, since the Fable row still holds."""
+    now = time.time()
+    monkeypatch.setattr(cli.time, "time", lambda: now)
+    pol = policy()
+    pol["paths"][norm_path(str(clitmp))] = {"paced": False}
+    write(clitmp / "policy.json", pol)
+    st = snapshot(now, session=10, week=98, fable=98, age=660)
+    st["buckets"]["week:all models"]["resets_epoch"] = now - 600
+    write(clitmp / "state.json", st)
+    assert hook.decide(pol, st, norm_path(str(clitmp)), now) == {"paced": False}
+    assert cli.cmd_status(str(clitmp)) == 0
+    out = capsys.readouterr().out
+    assert "RESERVE  | holds Fable calls" in out
+    assert "running -- the windows this caller answers to at 96% or over" in out
+    assert "running -- the windows at 96%" not in out
 
 
 def test_status_names_a_shared_global_off(clitmp, capsys):

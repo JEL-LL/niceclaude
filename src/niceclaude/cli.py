@@ -77,7 +77,7 @@ from ._shared import (  # noqa: E402
     SETTINGS_PATH,
     MAX_STALE, STALL_MARKER_PATH, STATE_PATH, WINDOW_SECONDS, account_paths,
     account_slug, account_switch, blind_delay_of, bucket_pace, coerce_num,
-    enforce_sets, global_state, model_matches,
+    enforce_sets, finite, global_state, model_matches,
     norm_path, normalize_enforce, off_or_num, override_sets, path_within,
     RESERVE_MAX, reserve_applies, reserve_of, reserve_scan, shared_enabled,
 )
@@ -2701,6 +2701,29 @@ def print_reserve_verdict(d, now):
           "reserve 0` lifts it.")
 
 
+def rolled_reserve_rows(rows, now, state):
+    """The reserve_scan rows at the line whose window has passed its reset
+    since the reading (hook.reserve_rolled, against `state`'s own
+    ts_epoch). Where no rule is in force the hook does not hold on them
+    (hook.reserve_entries, `unpaced`), so both `status` paths for such a
+    folder read them as clear."""
+    taken = finite(state.get("ts_epoch"))
+    return [r for r in rows
+            if r["at"] and hook.reserve_rolled(r, now, taken)]
+
+
+def print_rolled_running(reserve, why):
+    """The `right now:` lines for a folder with no rule in force whose only
+    windows at the line have rolled since their reading; `why` says why no
+    rule is in force there."""
+    # "this caller answers to": a live per-model row at the line may sit in
+    # the table above, holding only callers of that model.
+    print(f"right now:      running -- the windows this caller answers to at "
+          f"{100 - reserve:g}% or over")
+    print(f"                have reset since their reading, and {why} the "
+          f"hook does not hold on them")
+
+
 def print_reserve_watch(pol, override, key, now):
     """In a folder nothing paces, the windows the reserve watches and
     whether any holds, from the hook's own verdict."""
@@ -2715,21 +2738,29 @@ def print_reserve_watch(pol, override, key, now):
                 if foreign is not None else "no usable snapshot yet")
         print(f"  {what}. The hook refreshes on the next tool call; if that "
               f"fails it")
-        print("  holds blind for blind_delay, then lets the call through.")
+        print("  lets the call through: with no rule here it does not hold "
+              "blind.")
         return
     dflt = pol.get("defaults")
     dflt = dflt if isinstance(dflt, dict) else {}
     chunk = max(1.0, coerce_num(dflt.get("chunk", DEFAULT_CHUNK),
                                 DEFAULT_CHUNK))
+    # A row at the line whose window has passed its reset since the reading
+    # says nothing about the window now running, and with no rule here the
+    # hook does not hold on it (hook.reserve_entries, `unpaced`).
+    rolled = rolled_reserve_rows(rows, now, st)
     for row in rows:
-        if row["at"]:
+        if row in rolled:
+            tail = ("clear    | window reset since this reading; no rule "
+                    "here, so it does not hold")
+        elif row["at"]:
             tail = f"RESERVE  | {reserve_hold_text(row, now, chunk)}"
         elif row["expired"]:
             tail = "clear    | window reset since this reading"
         else:
             tail = "clear"
         print(f"  {row['key']:22} {row['pct']:>3.0f}% used | {tail}")
-    if any(r["at"] and r["per_model"] for r in rows):
+    if any(r["at"] and r["per_model"] and r not in rolled for r in rows):
         print("  (a per-model RESERVE row holds only callers of that model; "
               "the verdict below")
         print("   is for a caller of any other model)")
@@ -2737,6 +2768,8 @@ def print_reserve_watch(pol, override, key, now):
     d = hook.decide(pol, st, key, now, override=override)
     if d.get("reserve"):
         print_reserve_verdict(d, now)
+    elif any(reserve_applies(r, None) for r in rolled):
+        print_rolled_running(reserve, "with no rule here")
     else:
         print(f"right now:      running -- no window this caller answers to "
               f"is at {100 - reserve:g}%")
@@ -2886,8 +2919,11 @@ def cmd_status(path):
     active = gstate == "on" and entry.get("paced", False)
     # The reserve's own view of every row, from the helper the hook uses.
     reserve = reserve_of(pol) if gstate != "off" else 0
-    at_reserve = {r["key"]: r for r in reserve_scan(st["buckets"], now,
-                                                    reserve) if r["at"]}
+    scanned = reserve_scan(st["buckets"], now, reserve)
+    at_reserve = {r["key"]: r for r in scanned if r["at"]}
+    # With no rule in force here (an `off` rule, `global reserve-only`) the
+    # hook holds nothing on a rolled row; a paced folder still holds blind.
+    rolled = [] if active else rolled_reserve_rows(scanned, now, st)
     if not active:
         # Otherwise the rule block says `enforces session` two lines up while
         # every row reads `ignored`, which looks like a bug rather than the
@@ -3045,7 +3081,7 @@ def cmd_status(path):
         print("\n  (verdict below is for a caller with no per-model bucket; a "
               "caller whose model\n   has a `per call` row above also answers "
               "to that row)")
-    if any(r["per_model"] for r in at_reserve.values()):
+    if any(r["per_model"] and r not in rolled for r in at_reserve.values()):
         print("\n  (a per-model RESERVE row holds only callers of that model; "
               "the verdict below\n   is for a caller of any other model)")
     print()
@@ -3053,7 +3089,11 @@ def cmd_status(path):
         print_reserve_verdict(d, now)
         return 0
     if not d.get("paced"):
-        if reserve:
+        if reserve and any(reserve_applies(r, None) for r in rolled):
+            print_rolled_running(reserve, "with pacing off here" if
+                                 gstate == "on" else
+                                 f"with pacing suspended by global {gstate}")
+        elif reserve:
             print(f"right now:      not paced -- only the reserve can hold "
                   f"here, and nothing is at {100 - reserve:g}%")
         else:
