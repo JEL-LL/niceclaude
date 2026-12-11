@@ -104,6 +104,13 @@ LINE_RE = re.compile(
     r"(?:\s*\((?P<label>[^)]*)\))?"
     r"\s*:\s*"
     r"(?P<pct>[<>]?\s*[\d.]+)\s*%\s*used"
+    # Progress fields the renderer may insert between "used" and "resets":
+    # "1h 37m of 5h" on the session line, "day 6 of 7" on the weekly one
+    # (first seen 2026-12). Without this the whole line failed to match and
+    # session + week:all-models vanished, leaving only week:<model>. Any
+    # separator-delimited field is skipped, as long as it is not itself the
+    # resets clause, so the next field the renderer adds does not do it again.
+    r"(?:\s*[\u00b7*|]\s*(?!resets\b)[^\u00b7*|]+?)*?"
     # The timezone is whatever the renderer prints in parentheses. [A-Z]{2,5}
     # only ever matched a box set to UTC; a normal workstation reports an IANA
     # name ("America/New_York"), which failed the class, failed the optional

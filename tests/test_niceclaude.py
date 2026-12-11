@@ -111,6 +111,24 @@ def test_labelled_and_saturated_buckets(line, key, label, pct):
     assert buckets[key]["pct"] == pct
 
 
+@pytest.mark.parametrize("line,key,pct,resets_raw,tz", [
+    # The 2026-12 renderer adds a progress field between "used" and "resets".
+    ("Current session: 30% used \u00b7 1h 37m of 5h \u00b7 resets Dec 11, 8pm "
+     "(America/New_York)", "session", 30.0, "Dec 11, 8pm", "America/New_York"),
+    ("Current week (all models): 65% used \u00b7 day 6 of 7 \u00b7 resets Dec 12, "
+     "7pm (America/New_York)", "week:all models", 65.0, "Dec 12, 7pm",
+     "America/New_York"),
+    ("Current session: 30% used \u00b7 1h 37m of 5h", "session", 30.0, None, None),
+])
+def test_progress_field_before_resets(line, key, pct, resets_raw, tz):
+    buckets, unparsed, info = cli.parse_usage(line, NOW)
+    assert unparsed == []
+    assert list(buckets) == [key]
+    assert buckets[key]["pct"] == pct
+    assert buckets[key]["resets_raw"] == resets_raw
+    assert buckets[key]["tz"] == tz
+
+
 @pytest.mark.parametrize("line", [
     "Session limit reached. Try again after 9pm.",
     "Your weekly limit reached for Opus.",
